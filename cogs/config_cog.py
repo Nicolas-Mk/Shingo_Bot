@@ -37,6 +37,10 @@ MODULOS_VALIDOS = {
     "levelup":      "Mensagens de level up no chat",
     "levelup_ping": "Marcar (ping) o usuário ao subir de nível",
     "gerador":      "Gerador de texto aleatório (desafio de digitação)",
+    "pedido_guilda": "Pedidos da guilda de anime (a cada 4~6h)",
+    "raid":          "Raid mensal de anime",
+    "pedido_manga":  "Pedidos da guilda de mangá (a cada 4~6h)",
+    "raid_manga":    "Raid mensal de mangá",
 }
 
 

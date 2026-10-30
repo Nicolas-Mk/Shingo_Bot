@@ -7,19 +7,15 @@ import aiohttp
 from io import BytesIO
 from datetime import datetime, timezone, timedelta
 
-from PIL import Image, ImageDraw, ImageOps
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 from cogs.config_cog import get_config
 
 from cogs.mal_visual import (
-    _BG, _CARD_BG, _ROW_BG, _TEXT_MAIN, _TEXT_MUTED,
-    _CARD_W, _HEADER_H, _ROW_H, _GAP, _PAD, _COVER_RATIO, _SS,
     COR_ANIME, COR_MANGA,
-    _fonte, _mascara_arredondada, _mascara_circular, _desenhar_icone_status,
-    _truncar_texto, _placeholder_cover, _placeholder_avatar, _abrir_imagem,
-    _finalizar_canvas,
+    recortar_e_comprimir_avatar, comprimir_capa,
+    gerar_imagem_lote, gerar_imagem_cabecalho,
 )
 from cogs.mal_easter_eggs import EasterEggManager, EventoEasterEgg
 
@@ -38,30 +34,14 @@ LIMITE_PAGINA: int = 100
 # Pausa entre páginas na sincronização completa (segundos)
 PAUSA_PAGINACAO: float = 300.0  # 5 minutos
 
-# Qualidade de compressão JPEG para avatares (50-70 recomendado)
-QUALIDADE_AVATAR: int = 60
-
-# Qualidade de compressão JPEG para capas de anime/mangá
-QUALIDADE_CAPA: int = 65
-
-# Intervalo mínimo entre sincronizações de favoritos (Jikan) por usuário
+# Intervalo mínimo entre sincronizações de favoritos por usuário.
+# (Sem uso no momento: a fonte de favoritos — Jikan — foi descontinuada.
+# Mantido para quando uma nova fonte for implementada.)
 COOLDOWN_FAVORITOS = timedelta(days=7)
 
 # Quantas atualizações de um mesmo usuário entram em uma única imagem
 # antes de continuar em uma nova mensagem.
 ITENS_POR_IMAGEM: int = 2
-
-# Pausa entre chamadas ao Jikan ao processar vários usuários em sequência
-# (sync de favoritos). O Jikan é um proxy comunitário gratuito e documenta
-# dois limites simultâneos: 3 req/s E 60 req/min — o segundo é o que
-# realmente importa aqui, porque passa despercebido: 0.5s de pausa dá
-# 120 req/min, o DOBRO do permitido, e passa a estourar 429 conforme a
-# base de usuários cresce. 1.1s mantém uma margem segura (~54 req/min).
-PAUSA_JIKAN: float = 1.1
-
-# Tentativas de retry em erros transitórios do Jikan (429/5xx/timeout)
-# antes de desistir e devolver None (o que preserva os dados anteriores).
-JIKAN_MAX_TENTATIVAS: int = 4
 
 # ══════════════════════════════════════════════
 
@@ -175,7 +155,6 @@ def bytes_para_file(img_bytes: bytes, username: str) -> discord.File:
     buffer.seek(0)
     return discord.File(buffer, filename=f"avatar_{username}.png")
 
-
 # ──────────────────────────────────────────────
 #  Persistência — capas de anime/mangá (cache local)
 # ──────────────────────────────────────────────
@@ -215,7 +194,6 @@ def salvar_capa(item_id: str, tipo: str, imagem_bytes: bytes):
             (item_id, tipo, imagem_bytes, datetime.now(timezone.utc).isoformat())
         )
         conn.commit()
-
 
 # ──────────────────────────────────────────────
 #  Persistência — filtros
@@ -314,13 +292,11 @@ def salvar_snapshots_em_lote(
     Usa INSERT ... ON CONFLICT DO UPDATE (em vez de INSERT OR REPLACE) e
     deliberadamente NÃO inclui `is_favorite` no SET: REPLACE apagava e
     recriava a linha inteira, resetando is_favorite pra 0 toda vez que
-    qualquer campo de progresso mudava (favoritos só voltavam no próximo
-    /mal_forcar_favoritos ou na sincronização semanal). Com upsert seletivo,
-    is_favorite fica intocado aqui — quem escreve nele é atualizar_favoritos_db.
+    qualquer campo de progresso mudava. Com upsert seletivo, is_favorite
+    fica intocado aqui — quem escreve nele é atualizar_favoritos_db.
 
     IMPORTANTE: assume que existe uma constraint UNIQUE/PRIMARY KEY em
-    (username, tipo, item_id) em mal_snapshots (o INSERT OR REPLACE anterior
-    já dependia disso).
+    (username, tipo, item_id) em mal_snapshots.
     """
     if not itens:
         return
@@ -412,9 +388,11 @@ def salvar_progresso_mensal_em_lote(username: str, tipo: str, itens: list[Progre
 # ──────────────────────────────────────────────
 #  Persistência — favoritos
 # ──────────────────────────────────────────────
-
-JIKAN_BASE = "https://api.jikan.moe/v4"
-
+#
+# A fonte de favoritos (Jikan) foi descontinuada, então hoje NADA chama
+# estas funções. Elas ficam aqui, prontas, para quando uma nova fonte de
+# dados for implementada: basta obter um set[str] de anime_ids e chamar
+# atualizar_favoritos_db(username, ids).
 
 def carregar_ultima_sync_favoritos(username: str) -> datetime | None:
     """Retorna o timestamp (UTC) da última sincronização de favoritos, ou None se nunca rodou."""
@@ -456,12 +434,9 @@ def _garantir_tabela_favoritos_lote(conn: sqlite3.Connection):
 
 def carregar_ultimo_lote_favoritos() -> datetime | None:
     """
-    Timestamp (UTC) do início da última rodada SEMANAL de sincronização de
-    favoritos (todos os usuários). Diferente de carregar_ultima_sync_favoritos
-    (que é por usuário e só grava em caso de SUCESSO): este é um controle de
-    lote único, gravado assim que a rodada começa — então, mesmo que o Jikan
-    esteja fora do ar e todo mundo falhe, o bot não fica tentando de novo a
-    cada ciclo, só na próxima semana.
+    Timestamp (UTC) do início da última rodada de sincronização de favoritos
+    (todos os usuários). Controle de lote único, diferente de
+    carregar_ultima_sync_favoritos (por usuário, gravado só em caso de sucesso).
     """
     with sqlite3.connect("usuarios.db") as conn:
         _garantir_tabela_favoritos_lote(conn)
@@ -485,78 +460,6 @@ def marcar_inicio_lote_favoritos(quando: datetime):
             (quando.isoformat(),)
         )
         conn.commit()
-
-
-async def buscar_ids_favoritos_jikan(
-    session: aiohttp.ClientSession,
-    username: str,
-    tentativas: int = JIKAN_MAX_TENTATIVAS,
-) -> set[str] | None:
-    """
-    Consulta a API do Jikan e retorna os anime_ids dos favoritos do usuário.
-    Retorna None em caso de erro de rede (para não zerar dados por falha temporária).
-    Retorna set vazio se o usuário não tem favoritos ou a lista é privada.
-
-    O Jikan é um proxy comunitário gratuito em cima do MAL e sofre 429
-    (rate limit) e 5xx (instabilidade) com alguma frequência — isso é
-    esperado, não excepcional, então tentamos de novo com backoff em vez
-    de desistir na primeira falha. Um 429 respeita o header Retry-After
-    quando presente.
-    """
-    url = f"{JIKAN_BASE}/users/{username}/favorites"
-
-    for tentativa in range(1, tentativas + 1):
-        espera = 2 * tentativa  # backoff linear simples: 2s, 4s, 6s, 8s...
-
-        try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    animes = data.get("data", {}).get("anime", [])
-                    return {str(a["mal_id"]) for a in animes if "mal_id" in a}
-
-                elif resp.status in (403, 404):
-                    # Lista privada ou usuário não encontrado — não é erro, não insiste
-                    return set()
-
-                elif resp.status == 429:
-                    retry_after = resp.headers.get("Retry-After")
-                    if retry_after:
-                        try:
-                            espera = float(retry_after)
-                        except ValueError:
-                            pass
-                    print(
-                        f"[MAL Tracker] Jikan rate-limited (429) para '{username}' "
-                        f"— tentativa {tentativa}/{tentativas}, aguardando {espera:.1f}s."
-                    )
-
-                elif 500 <= resp.status < 600:
-                    print(
-                        f"[MAL Tracker] Jikan retornou {resp.status} (instável) para '{username}' "
-                        f"— tentativa {tentativa}/{tentativas}, aguardando {espera:.1f}s."
-                    )
-
-                else:
-                    print(f"[MAL Tracker] Jikan retornou {resp.status} para '{username}' (favoritos). Não é recuperável, desistindo.")
-                    return None
-
-        except asyncio.TimeoutError:
-            print(
-                f"[MAL Tracker] Timeout ao buscar favoritos de '{username}' "
-                f"— tentativa {tentativa}/{tentativas}, aguardando {espera:.1f}s."
-            )
-        except Exception as e:
-            print(
-                f"[MAL Tracker] Erro ao buscar favoritos de '{username}': {e} "
-                f"— tentativa {tentativa}/{tentativas}, aguardando {espera:.1f}s."
-            )
-
-        if tentativa < tentativas:
-            await asyncio.sleep(espera)
-
-    print(f"[MAL Tracker] ❌ Desisti de buscar favoritos de '{username}' após {tentativas} tentativa(s) — Jikan seguiu instável.")
-    return None
 
 
 def atualizar_favoritos_db(username: str, ids_favoritos: set[str]):
@@ -587,21 +490,11 @@ def atualizar_favoritos_db(username: str, ids_favoritos: set[str]):
 
 
 # ──────────────────────────────────────────────
-#  Utilitário de imagem — avatares
+#  Helper Discord — avatar
 # ──────────────────────────────────────────────
-
-def recortar_e_comprimir_avatar(img_bytes: bytes, username: str, qualidade: int = QUALIDADE_AVATAR) -> bytes:
-    img = Image.open(BytesIO(img_bytes)).convert("RGB")
-    w, h = img.size
-    lado = min(w, h)
-    left = (w - lado) // 2
-    img = img.crop((left, 0, left + lado, lado))
-    img = img.resize((128, 128), Image.LANCZOS)
-    buffer = BytesIO()
-    img.save(buffer, format="JPEG", quality=qualidade, optimize=True)
-    buffer.seek(0)
-    return buffer.getvalue()
-
+#
+# Compressão/recorte de avatares e capas vive em cogs/mal_visual.py
+# (importado no topo deste arquivo).
 
 def bytes_para_file_do_avatar(img_bytes: bytes, username: str) -> discord.File:
     buffer = BytesIO(img_bytes)
@@ -609,185 +502,12 @@ def bytes_para_file_do_avatar(img_bytes: bytes, username: str) -> discord.File:
     return discord.File(buffer, filename=f"avatar_{username}.jpg")
 
 
-def comprimir_capa(img_bytes: bytes, qualidade: int = QUALIDADE_CAPA) -> bytes:
-    img = Image.open(BytesIO(img_bytes)).convert("RGB")
-    img.thumbnail((300, 300), Image.LANCZOS)
-    buffer = BytesIO()
-    img.save(buffer, format="JPEG", quality=qualidade, optimize=True)
-    buffer.seek(0)
-    return buffer.getvalue()
-
-
 # ──────────────────────────────────────────────
-#  Geração dos cards visuais (estilo AniList)
+#  Utilitários da API do MAL
 # ──────────────────────────────────────────────
 #
-# As primitivas de desenho compartilhadas (fontes, máscaras, ícones de
-# status, supersampling etc.) vivem em cogs/mal_visual.py — importadas no
-# topo deste arquivo — para que os easter eggs (cogs/mal_easter_eggs.py)
-# usem exatamente o mesmo estilo visual sem depender deste módulo (e
-# vice-versa, evitando import circular).
-
-def gerar_imagem_lote(
-    usuario: str,
-    avatar_bytes: bytes | None,
-    itens: list[dict],
-    cor_destaque: tuple[int, int, int],
-    subtitulo: str,
-) -> bytes:
-    """
-    Gera um único PNG contendo até ITENS_POR_IMAGEM atividades do usuário,
-    no estilo de um card do AniList: avatar + nome no topo, e para cada
-    atividade uma linha com capa, status, título e detalhes.
-
-    Cada item em `itens` deve ter as chaves:
-        icone, label, titulo, meta (str opcional), timestamp (str), capa (bytes | None)
-
-    Desenhado em escala _SS e reduzido no final para eliminar serrilhado.
-    """
-    s = _SS
-    pad, header_h, row_h, gap, card_w = _PAD * s, _HEADER_H * s, _ROW_H * s, _GAP * s, _CARD_W * s
-
-    n = len(itens)
-    altura = pad * 2 + header_h + n * row_h + max(0, n - 1) * gap
-    canvas = Image.new("RGB", (card_w, altura), _BG)
-    draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle((0, 0, card_w - 1, altura - 1), radius=14 * s, fill=_CARD_BG)
-
-    # Tamanhos definidos como proporção da largura do card (não em px absolutos),
-    # pra continuar legível tanto em tela de desktop quanto de celular — o Discord
-    # sempre escala a imagem inteira pra caber na largura disponível, então o que
-    # importa é a razão fonte/canvas, não o valor em pixels do arquivo original.
-    f_user   = _fonte(27 * s, negrito=True)
-    f_sub    = _fonte(17 * s)
-    f_status = _fonte(20 * s)
-    f_title  = _fonte(24 * s, negrito=True)
-    f_meta   = _fonte(18 * s)
-
-    # ── Cabeçalho: avatar + username + subtítulo ──
-    av_tam = 54 * s
-    avatar_img = _abrir_imagem(avatar_bytes, _placeholder_avatar())
-    av = ImageOps.fit(avatar_img, (av_tam, av_tam))
-    canvas.paste(av, (pad, pad), _mascara_circular((av_tam, av_tam)))
-    draw.ellipse((pad, pad, pad + av_tam, pad + av_tam), outline=cor_destaque, width=3 * s)
-
-    tx = pad + av_tam + 16 * s
-    draw.text((tx, pad + 2 * s), f"@{usuario}", font=f_user, fill=(255, 255, 255))
-    draw.text((tx, pad + 2 * s + 34 * s), subtitulo, font=f_sub, fill=_TEXT_MUTED)
-
-    # ── Linhas de atividade ──
-    y = pad + header_h
-    for item in itens:
-        draw.rounded_rectangle((pad, y, card_w - pad, y + row_h - gap), radius=10 * s, fill=_ROW_BG)
-
-        cov_altura = row_h - gap - 16 * s
-        cov_largura = int(cov_altura * _COVER_RATIO)
-        cover_img = _abrir_imagem(item.get("capa"), _placeholder_cover())
-        cov = ImageOps.fit(cover_img, (cov_largura, cov_altura))
-        canvas.paste(cov, (pad + 8 * s, y + 8 * s), _mascara_arredondada((cov_largura, cov_altura), 8 * s))
-
-        tx2 = pad + 8 * s + cov_largura + 16 * s
-        largura_max = card_w - pad - 12 * s - tx2
-
-        status_y = y + 24 * s
-        icone_r = 12 * s
-        icone_cx = tx2 + icone_r
-        icone_cy = status_y + 13 * s
-        _desenhar_icone_status(draw, item["icone"], icone_cx, icone_cy, icone_r, _TEXT_MUTED)
-
-        label_x = tx2 + icone_r * 2 + 10 * s
-        draw.text((label_x, status_y), item["label"], font=f_status, fill=_TEXT_MUTED)
-
-        if item.get("timestamp"):
-            ts_w = draw.textlength(item["timestamp"], font=f_meta)
-            draw.text((card_w - pad - 10 * s - ts_w, status_y + 2 * s), item["timestamp"], font=f_meta, fill=_TEXT_MUTED)
-
-        titulo_disp = _truncar_texto(draw, item["titulo"], f_title, largura_max)
-        draw.text((tx2, y + 64 * s), titulo_disp, font=f_title, fill=cor_destaque)
-
-        if item.get("meta"):
-            meta_disp = _truncar_texto(draw, item["meta"], f_meta, largura_max)
-            draw.text((tx2, y + 112 * s), meta_disp, font=f_meta, fill=_TEXT_MAIN)
-
-        y += row_h
-
-    return _finalizar_canvas(canvas)
-
-
-_ICONE_CABECALHO_PATH = os.path.join("assets", "fiscal.jpg")
-_ICONE_CABECALHO_CACHE: bytes | None = None
-_ICONE_CABECALHO_CARREGADO = False
-
-
-def _carregar_icone_cabecalho() -> bytes | None:
-    """Lê assets/fiscal.jpg do disco uma única vez e mantém em cache em memória."""
-    global _ICONE_CABECALHO_CACHE, _ICONE_CABECALHO_CARREGADO
-    if not _ICONE_CABECALHO_CARREGADO:
-        _ICONE_CABECALHO_CARREGADO = True
-        if os.path.isfile(_ICONE_CABECALHO_PATH):
-            try:
-                with open(_ICONE_CABECALHO_PATH, "rb") as f:
-                    _ICONE_CABECALHO_CACHE = f.read()
-            except Exception as e:
-                print(f"[MAL Tracker] ⚠️  Não foi possível carregar '{_ICONE_CABECALHO_PATH}': {e}")
-                _ICONE_CABECALHO_CACHE = None
-        else:
-            print(f"[MAL Tracker] ⚠️  Ícone '{_ICONE_CABECALHO_PATH}' não encontrado.")
-            _ICONE_CABECALHO_CACHE = None
-    return _ICONE_CABECALHO_CACHE
-
-
-def gerar_imagem_cabecalho(
-    total_itens: int,
-    total_usuarios: int,
-    quando_str: str,
-) -> bytes:
-    """
-    Gera o card de abertura do relatório ("FISCALIZAÇÃO MYANIMELIST"),
-    no mesmo estilo visual dos cards de atualização. As informações ficam
-    no topo (fontes maiores) e, abaixo, um quadrado com a imagem fixa
-    assets/fiscal.jpg, centralizado e em tamanho legível.
-    """
-    s = _SS
-    pad, card_w = _PAD * s, _CARD_W * s
-
-    f_titulo = _fonte(32 * s, negrito=True)
-    f_sub    = _fonte(21 * s)
-
-    texto_atualizacoes = "atualização" if total_itens == 1 else "atualizações"
-    texto_usuarios = "usuário" if total_usuarios == 1 else "usuários"
-    linha_sub = (
-        f"{quando_str}   ·   {total_itens} {texto_atualizacoes} de {total_usuarios} {texto_usuarios}"
-    )
-
-    icone_tam = 200 * s
-
-    titulo_y  = pad + 6 * s
-    sub_y     = titulo_y + 44 * s
-    imagem_y  = sub_y + 38 * s
-    altura    = imagem_y + icone_tam + pad
-
-    canvas = Image.new("RGB", (card_w, altura), _BG)
-    draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle((0, 0, card_w - 1, altura - 1), radius=14 * s, fill=_CARD_BG)
-
-    titulo_w = draw.textlength("FISCALIZAÇÃO MYANIMELIST", font=f_titulo)
-    draw.text(((card_w - titulo_w) // 2, titulo_y), "FISCALIZAÇÃO MYANIMELIST", font=f_titulo, fill=(255, 255, 255))
-
-    sub_w = draw.textlength(linha_sub, font=f_sub)
-    draw.text(((card_w - sub_w) // 2, sub_y), linha_sub, font=f_sub, fill=_TEXT_MUTED)
-
-    icone_img = _abrir_imagem(_carregar_icone_cabecalho(), _placeholder_avatar())
-    icone = ImageOps.fit(icone_img, (icone_tam, icone_tam))
-    icone_x = (card_w - icone_tam) // 2
-    canvas.paste(icone, (icone_x, imagem_y), _mascara_arredondada((icone_tam, icone_tam), 16 * s))
-    draw.rounded_rectangle(
-        (icone_x, imagem_y, icone_x + icone_tam, imagem_y + icone_tam),
-        radius=16 * s, outline=COR_ANIME, width=3 * s
-    )
-
-    return _finalizar_canvas(canvas)
-
+# A geração dos cards (gerar_imagem_lote, gerar_imagem_cabecalho) e o
+# tratamento de imagens vivem em cogs/mal_visual.py.
 
 def _duracao_min_do_node(node: dict) -> int:
     """
@@ -829,11 +549,9 @@ class MalTrackerCog(commands.Cog):
         # easter eggs (ou o mesmo disparando mais de uma vez) no mesmo ciclo.
         self._cache_eventos_easter_eggs: dict[str, list[EventoEasterEgg]] = {}
         self.monitorar_loop.start()
-        self.favoritos_semanal_loop.start()
 
     def cog_unload(self):
         self.monitorar_loop.cancel()
-        self.favoritos_semanal_loop.cancel()
         if self._session and not self._session.closed:
             asyncio.create_task(self._session.close())
 
@@ -1030,40 +748,11 @@ class MalTrackerCog(commands.Cog):
 
         return (resultado["anime"], resultado["manga"])
 
-    async def _sincronizar_favoritos_usuario(self, username: str, forcar: bool = False):
-        """
-        Consulta o Jikan e atualiza is_favorite no banco para o usuário.
-        Respeita COOLDOWN_FAVORITOS: só consulta o Jikan novamente se já tiver
-        passado o intervalo desde a última sincronização (a menos que forcar=True).
-        Chamado no boot, ao adicionar um usuário e a cada ciclo do loop horário.
-        Não faz nada se a resposta do Jikan indicar erro temporário (None).
-        """
-        if not forcar:
-            ultima = carregar_ultima_sync_favoritos(username)
-            if ultima is not None:
-                agora = datetime.now(timezone.utc)
-                if agora - ultima < COOLDOWN_FAVORITOS:
-                    return
-
-        session = await self._get_session()
-        ids_favoritos = await buscar_ids_favoritos_jikan(session, username)
-        if ids_favoritos is None:
-            # Erro de rede — mantém os dados anteriores intactos, não atualiza timestamp
-            return
-        atualizar_favoritos_db(username, ids_favoritos)
-        salvar_ultima_sync_favoritos(username, datetime.now(timezone.utc))
-        print(
-            f"[MAL Tracker] Favoritos de '{username}' atualizados "
-            f"({len(ids_favoritos)} anime(s) marcado(s))."
-        )
-
     async def _sincronizar_usuario_completo(self, username: str):
         """
         Dispara a sincronização completa de anime + manga para um usuário.
         Idempotente: não faz nada se o usuário já tiver snapshots.
         Usa _sync_em_andamento para evitar execuções paralelas.
-        Ao final, sincroniza também os favoritos via Jikan (sempre, ignorando cooldown,
-        pois é a primeira sincronização do usuário).
         """
         if username in self._sync_em_andamento:
             print(f"[MAL Tracker] Sync de '{username}' já em andamento, pulando.")
@@ -1076,14 +765,16 @@ class MalTrackerCog(commands.Cog):
         try:
             await self._sincronizar_lista_completa(username, "anime")
             await self._sincronizar_lista_completa(username, "manga")
-            # Popula favoritos logo após o sync completo
-            await self._sincronizar_favoritos_usuario(username, forcar=True)
         finally:
             self._sync_em_andamento.discard(username)
 
     # ──────────────────────────────────────────
-    #  Avatar
+    #  Imagens (capas)
     # ──────────────────────────────────────────
+    #
+    # Avatares: não há mais download automático (a fonte era o Jikan).
+    # O avatar vem apenas do cache em mal_avatares, preenchido via
+    # /mal_avatar; sem ele, o card usa o placeholder cinza.
 
     async def _baixar_bytes(self, session: aiohttp.ClientSession, url: str) -> bytes | None:
         try:
@@ -1094,49 +785,6 @@ class MalTrackerCog(commands.Cog):
                 return await resp.read()
         except Exception as e:
             print(f"[MAL Tracker] ⚠️  Erro ao baixar {url}: {e}")
-            return None
-
-    async def _obter_avatar_bytes(self, username: str) -> bytes | None:
-        """Retorna os bytes JPEG já comprimidos do avatar, usando cache local."""
-        icon_bytes = carregar_avatar(username)
-        if icon_bytes:
-            return icon_bytes
-
-        print(f"[MAL Tracker] 🔄 Baixando avatar de '{username}' do Jikan...")
-        try:
-            async with aiohttp.ClientSession() as s:
-                async with s.get(
-                    f"https://api.jikan.moe/v4/users/{username}",
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    if resp.status != 200:
-                        print(f"[MAL Tracker] ⚠️  Jikan retornou {resp.status} para '{username}'.")
-                        return None
-                    data = await resp.json()
-                    img_url = (
-                        data.get("data", {})
-                        .get("images", {})
-                        .get("jpg", {})
-                        .get("image_url")
-                    )
-                    if not img_url:
-                        return None
-
-                img_bytes = await self._baixar_bytes(s, img_url)
-                if not img_bytes:
-                    return None
-
-            icon_comprimido    = recortar_e_comprimir_avatar(img_bytes, username)
-            tamanho_original   = len(img_bytes)
-            tamanho_comprimido = len(icon_comprimido)
-            reducao = round(((tamanho_original - tamanho_comprimido) / tamanho_original) * 100, 1)
-
-            salvar_avatar(username, icon_comprimido)
-            print(f"[MAL Tracker] 💾 Avatar de '{username}' em cache ({reducao}% menor).")
-            return icon_comprimido
-
-        except Exception as e:
-            print(f"[MAL Tracker] ❌ Erro ao processar avatar de '{username}': {e}")
             return None
 
     async def _obter_capa_bytes(self, item_id: str, tipo: str, url: str | None) -> bytes | None:
@@ -1178,7 +826,7 @@ class MalTrackerCog(commands.Cog):
         return json.dumps(base, sort_keys=True)
 
     # ──────────────────────────────────────────
-    #  Progresso mensal (acumulado direto nas colunas de mal_snapshots)
+    #  Progresso mensal (tabela mal_progresso_mensal)
     # ──────────────────────────────────────────
 
     def _mes_chave(self, timestamp: str) -> str:
@@ -1247,7 +895,7 @@ class MalTrackerCog(commands.Cog):
         status_permitidos: list[str],              # filtros já resolvidos pela guild
         primeira_vez: bool = False,                # True = usuário sem snapshots ainda
         username: str = "",                        # apenas para contexto nos logs
-    ) -> tuple[list[dict], list[tuple[str, str, str]], list[tuple[str, str, str, int, int, int, int]], list[EventoEasterEgg]]:
+    ) -> tuple[list[dict], list[tuple[str, str, str]], list[ProgressoUpsert], list[EventoEasterEgg]]:
         """
         Compara itens da API contra snapshots do banco.
 
@@ -1263,7 +911,7 @@ class MalTrackerCog(commands.Cog):
         """
         novas:             list[dict]                 = []
         upserts:            list[tuple[str, str, str]] = []
-        upserts_progresso:  list[tuple[str, str, str, int, int, int, int]] = []
+        upserts_progresso:  list[ProgressoUpsert]       = []
         eventos_easter_egg:  list[EventoEasterEgg]      = []
 
         for item in itens:
@@ -1652,7 +1300,8 @@ class MalTrackerCog(commands.Cog):
         if not combinados:
             return []
 
-        avatar_bytes = await self._obter_avatar_bytes(usuario)
+        # Avatar só do cache (definido via /mal_avatar); None → placeholder no card.
+        avatar_bytes = carregar_avatar(usuario)
 
         arquivos: list[tuple[discord.File, tuple[int, int, int]]] = []
         lotes = [combinados[i:i + ITENS_POR_IMAGEM] for i in range(0, len(combinados), ITENS_POR_IMAGEM)]
@@ -1752,12 +1401,6 @@ class MalTrackerCog(commands.Cog):
                 self._cache_mudancas_ciclo[username] = {}
                 self._cache_eventos_easter_eggs[username] = []
 
-            # Favoritos NÃO são mais sincronizados aqui — isso rodava a cada
-            # ciclo horário pra TODOS os usuários (o cooldown individual só
-            # era gravado em caso de sucesso, então uma instabilidade no
-            # Jikan fazia o bot tentar de novo pra todo mundo hora a hora).
-            # Ver favoritos_semanal_loop, que roda em lote, uma vez por semana.
-
             await asyncio.sleep(0.3)  # pausa de cortesia pro rate limit da API do MAL
 
         # ── Fase 2: relatório — cada guild filtra e envia ────────────────────
@@ -1794,6 +1437,11 @@ class MalTrackerCog(commands.Cog):
 
         await asyncio.gather(*[processar_guild(guild) for guild in self.bot.guilds])
 
+        # Fim do ciclo: snapshots atualizados e relatório já postado. Avisa os outros cogs
+        # (o AnimeAleatorioCog confere as quests agora, para a recompensa sair junto com o
+        # card de atualização em vez de esperar o relógio próprio dele).
+        self.bot.dispatch("mal_ciclo_concluido")
+
     @monitorar_loop.error
     async def monitorar_loop_error(self, error: Exception):
         """
@@ -1824,74 +1472,6 @@ class MalTrackerCog(commands.Cog):
         print("[MAL Tracker] Primeiro relatório em 1 hora.")
 
     # ──────────────────────────────────────────
-    #  Loop semanal — favoritos (Jikan)
-    # ──────────────────────────────────────────
-    #
-    # Roda em LOTE (todos os usuários de uma vez), separado do monitorar_loop
-    # horário. O controle de "quando foi a última rodada" é de nível de lote
-    # (marcar_inicio_lote_favoritos/carregar_ultimo_lote_favoritos), não por
-    # usuário — isso é o que garante a cadência semanal mesmo se o Jikan
-    # estiver instável e boa parte dos usuários falhar na rodada: como a
-    # marca é gravada no INÍCIO da rodada (não só em caso de sucesso), a
-    # próxima tentativa só acontece na semana seguinte, em vez de a cada
-    # checagem horária como acontecia antes.
-    #
-    # Roda de hora em hora só pra CHECAR se já passou uma semana — o
-    # trabalho pesado (uma chamada ao Jikan por usuário) só acontece quando
-    # a rodada realmente é disparada.
-    @tasks.loop(hours=1)
-    async def favoritos_semanal_loop(self):
-        await self.bot.wait_until_ready()
-
-        ultimo_lote = carregar_ultimo_lote_favoritos()
-        agora = datetime.now(timezone.utc)
-        if ultimo_lote is not None and (agora - ultimo_lote) < COOLDOWN_FAVORITOS:
-            return
-
-        marcar_inicio_lote_favoritos(agora)
-        todos_usuarios = carregar_todos_usuarios()
-        print(f"[MAL Tracker] 🌟 Iniciando sincronização SEMANAL de favoritos ({len(todos_usuarios)} usuário(s))...")
-
-        sucesso = 0
-        falhas = 0
-        for username in todos_usuarios:
-            try:
-                # forcar=True: o cooldown de 7 dias já foi resolvido no nível
-                # do lote acima: se a rodada disparou, todo mundo é sincronizado.
-                antes = carregar_ultima_sync_favoritos(username)
-                await self._sincronizar_favoritos_usuario(username, forcar=True)
-                depois = carregar_ultima_sync_favoritos(username)
-                if depois != antes:
-                    sucesso += 1
-                else:
-                    falhas += 1
-            except Exception as e:
-                falhas += 1
-                print(f"[MAL Tracker] ❌ Erro ao sincronizar favoritos de '{username}': {e}")
-                traceback.print_exc()
-            # Ver PAUSA_JIKAN: 0.5s aqui equivalia a 120 req/min, o dobro do
-            # limite de 60/min do Jikan — provável causa de instabilidade
-            # persistente conforme a base de usuários cresce.
-            await asyncio.sleep(PAUSA_JIKAN)
-
-        print(
-            f"[MAL Tracker] ✅ Sincronização semanal de favoritos concluída "
-            f"({sucesso}/{len(todos_usuarios)} sem erro, {falhas} falha(s) — ver log acima)."
-        )
-
-    @favoritos_semanal_loop.before_loop
-    async def antes_do_loop_favoritos(self):
-        await self.bot.wait_until_ready()
-
-    @favoritos_semanal_loop.error
-    async def favoritos_semanal_loop_error(self, error: Exception):
-        print(f"[MAL Tracker] 🚨 ERRO FATAL no favoritos_semanal_loop: {error}")
-        traceback.print_exc()
-        if not self.favoritos_semanal_loop.is_running():
-            print("[MAL Tracker] 🔁 Reiniciando favoritos_semanal_loop após erro fatal.")
-            self.favoritos_semanal_loop.restart()
-
-    # ──────────────────────────────────────────
     #  Comandos — cadastro
     # ──────────────────────────────────────────
 
@@ -1917,20 +1497,21 @@ class MalTrackerCog(commands.Cog):
 
         salvar_usuario(guild_id, username)
 
+        aviso_avatar = "\n🖼️ Para aparecer com foto nos cards, use `/mal_avatar`."
+
         # Se for a primeira vez deste username em qualquer guild, dispara sync completo
         if not usuario_tem_snapshots(username):
             asyncio.create_task(self._sincronizar_usuario_completo(username))
             await interaction.followup.send(
                 f"✅ `{username}` adicionado! Estou sincronizando a lista completa em segundo plano "
                 f"(pode levar alguns minutos dependendo do tamanho da lista). "
-                f"As notificações começam após a sincronização.",
+                f"As notificações começam após a sincronização." + aviso_avatar,
                 ephemeral=True
             )
         else:
-            # Usuário já sincronizado — atualiza favoritos imediatamente (ignora cooldown)
-            asyncio.create_task(self._sincronizar_favoritos_usuario(username, forcar=True))
             await interaction.followup.send(
-                f"✅ `{username}` adicionado ao monitoramento! Será incluído no próximo relatório.",
+                f"✅ `{username}` adicionado ao monitoramento! Será incluído no próximo relatório."
+                + aviso_avatar,
                 ephemeral=True
             )
 
@@ -2121,53 +1702,6 @@ class MalTrackerCog(commands.Cog):
             f"✅ Relatório enviado com **{total}** atualização(ões).", ephemeral=True
         )
 
-    @app_commands.command(name="mal_forcar_favoritos", description="[Admin] Força a verificação de favoritos (ignora o cooldown semanal).")
-    @app_commands.describe(username="Apenas este usuário (opcional). Se omitido, força todos os monitorados nesta guild.")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def mal_forcar_favoritos(self, interaction: discord.Interaction, username: str | None = None):
-        await interaction.response.defer(ephemeral=True)
-
-        if username:
-            usuarios = carregar_usuarios(interaction.guild_id)
-            if username.lower() not in [u.lower() for u in usuarios]:
-                await interaction.followup.send(f"⚠️ `{username}` não está na lista desta guild.", ephemeral=True)
-                return
-            alvos = [username]
-        else:
-            alvos = carregar_usuarios(interaction.guild_id)
-            if not alvos:
-                await interaction.followup.send("📋 Nenhum usuário monitorado nesta guild.", ephemeral=True)
-                return
-
-        falhas = []
-        for u in alvos:
-            antes = carregar_ultima_sync_favoritos(u)
-            await self._sincronizar_favoritos_usuario(u, forcar=True)
-            depois = carregar_ultima_sync_favoritos(u)
-            if depois == antes:
-                falhas.append(u)
-            # Ver PAUSA_JIKAN — mesma lógica do loop semanal: 0.5s excedia
-            # o limite de 60 req/min do Jikan.
-            await asyncio.sleep(PAUSA_JIKAN)
-
-        if len(alvos) == 1:
-            if falhas:
-                await interaction.followup.send(
-                    f"❌ Não consegui atualizar os favoritos de `{alvos[0]}` — o Jikan seguiu instável mesmo "
-                    f"após {JIKAN_MAX_TENTATIVAS} tentativas. Veja o console para detalhes e tente de novo mais tarde.",
-                    ephemeral=True
-                )
-            else:
-                await interaction.followup.send(f"✅ Favoritos de `{alvos[0]}` atualizados.", ephemeral=True)
-        else:
-            sucesso = len(alvos) - len(falhas)
-            msg = f"✅ Favoritos de **{sucesso}/{len(alvos)}** usuário(s) atualizados."
-            if falhas:
-                msg += f"\n⚠️ Falharam (Jikan instável): {', '.join(f'`{u}`' for u in falhas)}"
-            await interaction.followup.send(msg, ephemeral=True)
-
-        print(f"[MAL Tracker] {interaction.user} forçou sync de favoritos: {', '.join(alvos)}.")
-
     @app_commands.command(
         name="mal_sincronizar_nsfw",
         description="[Admin] Preenche no banco itens NSFW que a API omitia antes da correção (rodar uma vez)."
@@ -2214,7 +1748,6 @@ class MalTrackerCog(commands.Cog):
         prox_str = f"<t:{int(proxima.timestamp())}:R>" if proxima else "desconhecido"
 
         usuarios = carregar_usuarios(interaction.guild_id)
-        guild_id = interaction.guild_id
 
         linhas_usuarios = []
         for u in usuarios:

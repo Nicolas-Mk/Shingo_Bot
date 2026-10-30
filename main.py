@@ -21,8 +21,14 @@ from cogs.mal_top_anime import MalTopCog
 from cogs.mal_top_manga import MalTopMangaCog
 from cogs.resumo_mes import ResumoMesCog
 from cogs.help_cog import HelpCog
-from cogs.anime_random_cog import AnimeAleatorioCog
+from cogs.anime_quest import QuestCog
+from cogs.anime_pedido import PedidoGuildaCog
+from cogs.anime_raid import RaidCog
+from cogs.manga_quest import MangaQuestCog
+from cogs.manga_pedido import MangaPedidoCog
+from cogs.manga_raid import MangaRaidCog
 from cogs.mal_estudios_cog import MalEstudiosCog
+from cogs.modificadores import ModificadoresCog
 
 load_dotenv()
 TOKEN = os.getenv('DISCORD_TOKEN')
@@ -54,9 +60,14 @@ class CustomBot(commands.Bot):
         await self.add_cog(MalTopMangaCog(self))
         await self.add_cog(ResumoMesCog(self))
         await self.add_cog(HelpCog(self))
-        await self.add_cog(AnimeAleatorioCog(self))
+        await self.add_cog(QuestCog(self))
+        await self.add_cog(PedidoGuildaCog(self))
+        await self.add_cog(RaidCog(self))
+        await self.add_cog(MangaQuestCog(self))
+        await self.add_cog(MangaPedidoCog(self))
+        await self.add_cog(MangaRaidCog(self))
         await self.add_cog(MalEstudiosCog(self))
-
+        await self.add_cog(ModificadoresCog(self))
         synced = await self.tree.sync()
         print(f"✅ {len(synced)} comandos sincronizados.")
 

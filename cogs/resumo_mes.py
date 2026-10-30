@@ -14,11 +14,13 @@ from cogs.mal_tracker import (
     carregar_avatar,
     carregar_capa,
     salvar_capa,
-    comprimir_capa,
     BRASILIA,
-    COR_ANIME,
     MAL_API_BASE,
     MAL_CLIENT_ID,
+)
+from cogs.mal_visual import (
+    COR_ANIME,
+    comprimir_capa,
     _SS,
     _BG,
     _CARD_BG,

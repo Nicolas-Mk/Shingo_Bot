@@ -47,11 +47,24 @@ HELP_CATEGORIAS: dict[str, dict] = {
     "loja": {
         "emoji": "🛍️",
         "titulo": "Loja",
-        "resumo": "Compre e use itens com seus flingers.",
-        "nota": None,
+        "resumo": "Navegue pela loja em categorias, compre e use itens com seus flingers.",
+        "nota": (
+            "A loja é organizada em **categorias e subcategorias**, tantas quanto os "
+            "admins quiserem (ex.: *Mandar animes › Mandar anime pro Jaré › Filme de anime*). "
+            "Use `/loja` para navegar pelo menu: escolha uma categoria para entrar, "
+            "um item para ver os detalhes e comprar, e use os botões para voltar.\n\n"
+            "• Itens comprados vão para o `/inventario` e são consumidos com `/usar_item`.\n"
+            "• Nos comandos de item, o autocomplete mostra o caminho da categoria de cada um.\n"
+            "• **Admins:** monte a estrutura com `/categoria_criar` (sem `pai` = raiz da "
+            "loja), crie itens com `/adicionar_item` escolhendo a `categoria`, e use "
+            "`/loja_arvore` para ver tudo de uma vez, com os IDs. Categorias e itens "
+            "podem ser movidos depois com `/categoria_editar` e `/loja_editar_item`."
+        ),
         "comandos": [
             "loja", "loja_comprar", "inventario", "usar_item",
             "adicionar_item", "loja_editar_item", "item_remover",
+            "categoria_criar", "categoria_editar", "categoria_remover",
+            "loja_arvore",
         ],
     },
     "perfil": {

@@ -2,18 +2,40 @@
 Utilitários visuais compartilhados para os cards em PNG do MAL Tracker
 (estilo AniList).
 
-Este módulo não conhece nada de Discord, MyAnimeList ou lógica de negócio —
-só primitivas de desenho (fontes, máscaras, ícones, quebra de texto,
-supersampling). Ele existe separado de mal_tracker_cog.py e
-mal_easter_eggs.py justamente para os dois poderem compartilhar o mesmo
-estilo visual sem que um dependa do outro (o que causaria import circular,
-já que o cog importa o manager de easter eggs).
+Este módulo concentra TUDO que é geração/tratamento de imagem: primitivas
+de desenho (fontes, máscaras, ícones, quebra de texto, supersampling), os
+geradores de card completos (lote de atividades e cabeçalho do relatório),
+a compressão de avatares/capas e o carregamento de assets do disco.
+
+Ele não conhece nada de Discord, MyAnimeList ou lógica de negócio: recebe
+dados simples (str, int, bytes, dict) e devolve bytes (PNG/JPEG). Quem
+precisa de um discord.File embrulha o resultado por conta própria. Isso
+permite que qualquer classe nova (cogs, easter eggs...) reaproveite o mesmo
+estilo visual sem depender do cog principal — evitando import circular, já
+que o cog importa o manager de easter eggs.
 """
 
 import math
+import os
 from io import BytesIO
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+# Cor RGB usada em todo o módulo.
+Cor = tuple[int, int, int]
+
+# ══════════════════════════════════════════════
+#  ⚙️  CONFIGURAÇÕES
+# ══════════════════════════════════════════════
+
+# Qualidade de compressão JPEG para avatares (50-70 recomendado)
+QUALIDADE_AVATAR: int = 60
+
+# Qualidade de compressão JPEG para capas de anime/mangá
+QUALIDADE_CAPA: int = 65
+
+# Imagem fixa exibida no card de cabeçalho do relatório
+ICONE_CABECALHO_PATH = os.path.join("assets", "fiscal.jpg")
 
 # ──────────────────────────────────────────────
 #  Paleta e dimensões compartilhadas
@@ -42,12 +64,19 @@ _COVER_RATIO = 80 / 115.97
 _SS = 3
 
 # Cores de destaque por tipo, usadas nos cards
-COR_ANIME = (99, 155, 255)   # azul
-COR_MANGA = (255, 130, 130)  # vermelho/rosa
+COR_ANIME: Cor = (99, 155, 255)   # azul
+COR_MANGA: Cor = (255, 130, 130)  # vermelho/rosa
 
 _PLACEHOLDER_COVER  = None
 _PLACEHOLDER_AVATAR = None
 
+# Cache em memória de arquivos lidos de disco por carregar_asset().
+_ASSETS_CACHE: dict[str, bytes | None] = {}
+
+
+# ──────────────────────────────────────────────
+#  Primitivas de desenho
+# ──────────────────────────────────────────────
 
 def _fonte(tamanho: int, negrito: bool = False) -> ImageFont.FreeTypeFont:
     nome = "DejaVuSans-Bold.ttf" if negrito else "DejaVuSans.ttf"
@@ -72,7 +101,7 @@ def _desenhar_icone_status(
     cx: float,
     cy: float,
     r: float,
-    cor: tuple[int, int, int],
+    cor: Cor,
 ):
     """
     Desenha um ícone de status como forma vetorial simples, centrado em (cx, cy)
@@ -192,3 +221,198 @@ def _finalizar_canvas(canvas: Image.Image) -> bytes:
     canvas.save(buffer, format="PNG", optimize=True)
     buffer.seek(0)
     return buffer.getvalue()
+
+
+# ──────────────────────────────────────────────
+#  Assets e compressão de imagens
+# ──────────────────────────────────────────────
+
+def carregar_asset(caminho: str) -> bytes | None:
+    """
+    Lê um arquivo de disco (ex.: assets/fiscal.jpg) uma única vez e mantém
+    o resultado em cache em memória — inclusive o fracasso (None), para o
+    aviso de "não encontrado" não se repetir a cada card gerado.
+    """
+    if caminho not in _ASSETS_CACHE:
+        conteudo: bytes | None = None
+        if os.path.isfile(caminho):
+            try:
+                with open(caminho, "rb") as arquivo:
+                    conteudo = arquivo.read()
+            except Exception as e:
+                print(f"[MAL Visual] ⚠️  Não foi possível carregar '{caminho}': {e}")
+        else:
+            print(f"[MAL Visual] ⚠️  Asset '{caminho}' não encontrado.")
+        _ASSETS_CACHE[caminho] = conteudo
+    return _ASSETS_CACHE[caminho]
+
+
+def _para_jpeg(img: Image.Image, qualidade: int) -> bytes:
+    buffer = BytesIO()
+    img.save(buffer, format="JPEG", quality=qualidade, optimize=True)
+    return buffer.getvalue()
+
+
+def recortar_e_comprimir_avatar(img_bytes: bytes, username: str = "", qualidade: int = QUALIDADE_AVATAR) -> bytes:
+    """
+    Recorta o avatar num quadrado (centralizado na horizontal), reduz para
+    128x128 e comprime em JPEG. `username` não é usado — fica só por
+    compatibilidade com quem já chama com ele.
+    """
+    img = Image.open(BytesIO(img_bytes)).convert("RGB")
+    largura, altura = img.size
+    lado = min(largura, altura)
+    esquerda = (largura - lado) // 2
+    img = img.crop((esquerda, 0, esquerda + lado, lado))
+    img = img.resize((128, 128), Image.LANCZOS)
+    return _para_jpeg(img, qualidade)
+
+
+def comprimir_capa(img_bytes: bytes, qualidade: int = QUALIDADE_CAPA) -> bytes:
+    """Reduz a capa para no máximo 300x300 (mantendo proporção) e comprime em JPEG."""
+    img = Image.open(BytesIO(img_bytes)).convert("RGB")
+    img.thumbnail((300, 300), Image.LANCZOS)
+    return _para_jpeg(img, qualidade)
+
+
+# ──────────────────────────────────────────────
+#  Cards visuais (estilo AniList)
+# ──────────────────────────────────────────────
+
+def gerar_imagem_lote(
+    usuario: str,
+    avatar_bytes: bytes | None,
+    itens: list[dict],
+    cor_destaque: Cor,
+    subtitulo: str,
+) -> bytes:
+    """
+    Gera um único PNG contendo as atividades de `itens` de um usuário, no
+    estilo de um card do AniList: avatar + nome no topo, e para cada
+    atividade uma linha com capa, status, título e detalhes. Quantos itens
+    cabem por imagem é decisão de quem chama.
+
+    Cada item em `itens` deve ter as chaves:
+        icone, label, titulo, meta (str opcional), timestamp (str), capa (bytes | None)
+
+    Desenhado em escala _SS e reduzido no final para eliminar serrilhado.
+    """
+    s = _SS
+    pad, header_h, row_h, gap, card_w = _PAD * s, _HEADER_H * s, _ROW_H * s, _GAP * s, _CARD_W * s
+
+    n = len(itens)
+    altura = pad * 2 + header_h + n * row_h + max(0, n - 1) * gap
+    canvas = Image.new("RGB", (card_w, altura), _BG)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle((0, 0, card_w - 1, altura - 1), radius=14 * s, fill=_CARD_BG)
+
+    # Tamanhos definidos como proporção da largura do card (não em px absolutos),
+    # pra continuar legível tanto em tela de desktop quanto de celular — o Discord
+    # sempre escala a imagem inteira pra caber na largura disponível, então o que
+    # importa é a razão fonte/canvas, não o valor em pixels do arquivo original.
+    f_user   = _fonte(27 * s, negrito=True)
+    f_sub    = _fonte(17 * s)
+    f_status = _fonte(20 * s)
+    f_title  = _fonte(24 * s, negrito=True)
+    f_meta   = _fonte(18 * s)
+
+    # ── Cabeçalho: avatar + username + subtítulo ──
+    av_tam = 54 * s
+    avatar_img = _abrir_imagem(avatar_bytes, _placeholder_avatar())
+    av = ImageOps.fit(avatar_img, (av_tam, av_tam))
+    canvas.paste(av, (pad, pad), _mascara_circular((av_tam, av_tam)))
+    draw.ellipse((pad, pad, pad + av_tam, pad + av_tam), outline=cor_destaque, width=3 * s)
+
+    cab_texto_x = pad + av_tam + 16 * s
+    draw.text((cab_texto_x, pad + 2 * s), f"@{usuario}", font=f_user, fill=(255, 255, 255))
+    draw.text((cab_texto_x, pad + 2 * s + 34 * s), subtitulo, font=f_sub, fill=_TEXT_MUTED)
+
+    # ── Linhas de atividade ──
+    y = pad + header_h
+    for item in itens:
+        draw.rounded_rectangle((pad, y, card_w - pad, y + row_h - gap), radius=10 * s, fill=_ROW_BG)
+
+        cov_altura = row_h - gap - 16 * s
+        cov_largura = int(cov_altura * _COVER_RATIO)
+        cover_img = _abrir_imagem(item.get("capa"), _placeholder_cover())
+        cov = ImageOps.fit(cover_img, (cov_largura, cov_altura))
+        canvas.paste(cov, (pad + 8 * s, y + 8 * s), _mascara_arredondada((cov_largura, cov_altura), 8 * s))
+
+        linha_texto_x = pad + 8 * s + cov_largura + 16 * s
+        largura_max = card_w - pad - 12 * s - linha_texto_x
+
+        status_y = y + 24 * s
+        status_raio = 12 * s
+        status_cx = linha_texto_x + status_raio
+        status_cy = status_y + 13 * s
+        _desenhar_icone_status(draw, item["icone"], status_cx, status_cy, status_raio, _TEXT_MUTED)
+
+        label_x = linha_texto_x + status_raio * 2 + 10 * s
+        draw.text((label_x, status_y), item["label"], font=f_status, fill=_TEXT_MUTED)
+
+        if item.get("timestamp"):
+            ts_w = draw.textlength(item["timestamp"], font=f_meta)
+            draw.text((card_w - pad - 10 * s - ts_w, status_y + 2 * s), item["timestamp"], font=f_meta, fill=_TEXT_MUTED)
+
+        titulo_disp = _truncar_texto(draw, item["titulo"], f_title, largura_max)
+        draw.text((linha_texto_x, y + 64 * s), titulo_disp, font=f_title, fill=cor_destaque)
+
+        if item.get("meta"):
+            meta_disp = _truncar_texto(draw, item["meta"], f_meta, largura_max)
+            draw.text((linha_texto_x, y + 112 * s), meta_disp, font=f_meta, fill=_TEXT_MAIN)
+
+        y += row_h
+
+    return _finalizar_canvas(canvas)
+
+
+def gerar_imagem_cabecalho(
+    total_itens: int,
+    total_usuarios: int,
+    quando_str: str,
+) -> bytes:
+    """
+    Gera o card de abertura do relatório ("FISCALIZAÇÃO MYANIMELIST"),
+    no mesmo estilo visual dos cards de atualização. As informações ficam
+    no topo (fontes maiores) e, abaixo, um quadrado com a imagem fixa
+    assets/fiscal.jpg (ICONE_CABECALHO_PATH), centralizado e em tamanho legível.
+    """
+    s = _SS
+    pad, card_w = _PAD * s, _CARD_W * s
+
+    f_titulo = _fonte(32 * s, negrito=True)
+    f_sub    = _fonte(21 * s)
+
+    texto_atualizacoes = "atualização" if total_itens == 1 else "atualizações"
+    texto_usuarios = "usuário" if total_usuarios == 1 else "usuários"
+    linha_sub = (
+        f"{quando_str}   ·   {total_itens} {texto_atualizacoes} de {total_usuarios} {texto_usuarios}"
+    )
+
+    selo_tam = 200 * s
+
+    titulo_y = pad + 6 * s
+    sub_y    = titulo_y + 44 * s
+    selo_y   = sub_y + 38 * s
+    altura   = selo_y + selo_tam + pad
+
+    canvas = Image.new("RGB", (card_w, altura), _BG)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle((0, 0, card_w - 1, altura - 1), radius=14 * s, fill=_CARD_BG)
+
+    titulo_w = draw.textlength("FISCALIZAÇÃO MYANIMELIST", font=f_titulo)
+    draw.text(((card_w - titulo_w) // 2, titulo_y), "FISCALIZAÇÃO MYANIMELIST", font=f_titulo, fill=(255, 255, 255))
+
+    sub_w = draw.textlength(linha_sub, font=f_sub)
+    draw.text(((card_w - sub_w) // 2, sub_y), linha_sub, font=f_sub, fill=_TEXT_MUTED)
+
+    selo_img = _abrir_imagem(carregar_asset(ICONE_CABECALHO_PATH), _placeholder_avatar())
+    selo = ImageOps.fit(selo_img, (selo_tam, selo_tam))
+    selo_x = (card_w - selo_tam) // 2
+    canvas.paste(selo, (selo_x, selo_y), _mascara_arredondada((selo_tam, selo_tam), 16 * s))
+    draw.rounded_rectangle(
+        (selo_x, selo_y, selo_x + selo_tam, selo_y + selo_tam),
+        radius=16 * s, outline=COR_ANIME, width=3 * s
+    )
+
+    return _finalizar_canvas(canvas)

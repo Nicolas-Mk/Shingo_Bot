@@ -13,6 +13,8 @@ from cogs.mal_tracker import (
     carregar_usuarios,
     carregar_avatar,
     BRASILIA,
+)
+from cogs.mal_visual import (
     COR_ANIME,
     COR_MANGA,
     _SS,
