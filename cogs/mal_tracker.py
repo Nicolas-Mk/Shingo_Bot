@@ -526,6 +526,615 @@ def _duracao_min_do_node(node: dict) -> int:
 #  Cog principal
 # ──────────────────────────────────────────────
 
+
+# ──────────────────────────────────────────────
+#  Interfaces administrativas — Components V2
+# ──────────────────────────────────────────────
+
+class MalEntradaView(discord.ui.LayoutView):
+    """Resposta visual V2 para o cadastro de um perfil do MyAnimeList."""
+
+    def __init__(self, username: str, titulo: str, descricao: str, sucesso: bool, sincronizando: bool = False):
+        super().__init__(timeout=180)
+        cor = 0x2E9D62 if sucesso else 0xD64545
+        container = discord.ui.Container(
+            discord.ui.TextDisplay(f"# {'✅' if sucesso else '⚠️'} {titulo}"),
+            discord.ui.TextDisplay(descricao),
+            accent_color=cor,
+        )
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(f"**Perfil:** [{username}](https://myanimelist.net/profile/{username})"))
+        if sucesso:
+            if sincronizando:
+                container.add_item(discord.ui.TextDisplay(
+                    "🔄 **Sincronização inicial em andamento**\n"
+                    "A lista completa está sendo importada em segundo plano. "
+                    "As notificações começam depois que essa sincronização terminar."
+                ))
+            else:
+                container.add_item(discord.ui.TextDisplay(
+                    "📡 Este perfil já possuía dados sincronizados e será incluído "
+                    "nas próximas verificações do monitoramento."
+                ))
+            container.add_item(discord.ui.TextDisplay(
+                "🖼️ Para personalizar a foto exibida nos cards, use `/mal_avatar`."
+            ))
+            linha = discord.ui.ActionRow()
+            linha.add_item(discord.ui.Button(
+                label="Abrir perfil no MyAnimeList",
+                style=discord.ButtonStyle.link,
+                url=f"https://myanimelist.net/profile/{username}",
+                emoji="🔗",
+            ))
+            container.add_item(linha)
+        self.add_item(container)
+
+
+
+
+class MalSairConfirmView(discord.ui.LayoutView):
+    """Confirmação V2 para remover um perfil do monitoramento da guild."""
+
+    def __init__(self, cog, guild_id: int, username: str, owner_id: int):
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.username = username
+        self.owner_id = owner_id
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("# ⚠️ Confirmar remoção"),
+            discord.ui.TextDisplay(
+                f"Você está prestes a remover **{username}** da lista de monitoramento deste servidor.\n"
+                "Essa ação interrompe o acompanhamento nesta guild. Os dados compartilhados e snapshots "
+                "só são removidos conforme as regras de persistência já existentes."
+            ),
+            accent_color=0xD69E36,
+        )
+        container.add_item(discord.ui.Separator())
+        row = discord.ui.ActionRow()
+        confirmar = discord.ui.Button(label="Confirmar remoção", style=discord.ButtonStyle.danger, emoji="🗑️")
+        cancelar = discord.ui.Button(label="Cancelar", style=discord.ButtonStyle.secondary, emoji="↩️")
+        confirmar.callback = self._confirmar
+        cancelar.callback = self._cancelar
+        row.add_item(confirmar)
+        row.add_item(cancelar)
+        container.add_item(row)
+        self.add_item(container)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Somente quem iniciou esta remoção pode confirmar ou cancelar.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _confirmar(self, interaction: discord.Interaction):
+        # Revalida a associação antes de excluir: o perfil pode ter sido removido
+        # por outro administrador enquanto esta confirmação estava aberta.
+        usuarios_atuais = carregar_usuarios(self.guild_id)
+        username_atual = next(
+            (u for u in usuarios_atuais if u.lower() == self.username.lower()),
+            None,
+        )
+        if username_atual is None:
+            resultado = discord.ui.LayoutView(timeout=60)
+            resultado.add_item(discord.ui.Container(
+                discord.ui.TextDisplay("# ⚠️ Perfil não encontrado"),
+                discord.ui.TextDisplay(
+                    "Este perfil já não está cadastrado no monitoramento desta guild."
+                ),
+                accent_color=0xD69E36,
+            ))
+            await interaction.response.edit_message(view=resultado)
+            return
+
+        remover_usuario(self.guild_id, username_atual)
+        resultado = discord.ui.LayoutView(timeout=60)
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("# ✅ Perfil removido"),
+            discord.ui.TextDisplay(
+                f"**{self.username}** não faz mais parte do monitoramento deste servidor."
+            ),
+            accent_color=0x2E9D62,
+        )
+        resultado.add_item(container)
+        await interaction.response.edit_message(view=resultado)
+        print(f"[MAL Tracker] '{self.username}' removido por {interaction.user} na guild {self.guild_id}.")
+
+    async def _cancelar(self, interaction: discord.Interaction):
+        resultado = discord.ui.LayoutView(timeout=60)
+        resultado.add_item(discord.ui.Container(
+            discord.ui.TextDisplay("# ↩️ Remoção cancelada"),
+            discord.ui.TextDisplay(f"**{self.username}** continua na lista de monitoramento."),
+            accent_color=0x5865F2,
+        ))
+        await interaction.response.edit_message(view=resultado)
+
+
+class MalFiltrosView(discord.ui.LayoutView):
+    """Painel V2 para alternar filtros sem alterar o esquema do SQLite."""
+
+    def __init__(self, guild_id: int, owner_id: int):
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self._montar()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Este painel foi aberto por outro administrador. Use `/mal_filtros` para abrir o seu.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _montar(self):
+        filtros = carregar_filtros(self.guild_id)
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("# 🎛️ Filtros de status — MAL Tracker"),
+            discord.ui.TextDisplay(
+                "Clique nos botões para ativar ou desativar os status que entram "
+                "nos relatórios desta guild. Verde indica ativo; cinza indica inativo."
+            ),
+            accent_color=0x2E51A2,
+        )
+        container.add_item(discord.ui.Separator())
+
+        configuracoes = (
+            ("anime", "🎬 Anime", ROTULOS_ANIME),
+            ("manga", "📚 Mangá", ROTULOS_MANGA),
+        )
+
+        for tipo, titulo, rotulos in configuracoes:
+            container.add_item(discord.ui.TextDisplay(f"## {titulo}"))
+            linha = discord.ui.ActionRow()
+
+            for status, label in rotulos.items():
+                ativo = status in filtros[tipo]
+                botao = discord.ui.Button(
+                    label=label,
+                    style=discord.ButtonStyle.success if ativo else discord.ButtonStyle.secondary,
+                    emoji="🟢" if ativo else "⚪",
+                    custom_id=f"mal:filtro:{self.guild_id}:{tipo}:{status}",
+                )
+
+                async def alternar(
+                    interaction: discord.Interaction,
+                    tipo_atual=tipo,
+                    status_atual=status,
+                ):
+                    toggle_filtro(self.guild_id, tipo_atual, status_atual)
+                    await interaction.response.edit_message(
+                        view=MalFiltrosView(self.guild_id, self.owner_id)
+                    )
+
+                botao.callback = alternar
+                linha.add_item(botao)
+
+            container.add_item(linha)
+            container.add_item(discord.ui.Separator())
+
+        container.add_item(
+            discord.ui.TextDisplay(
+                "-# As alterações são gravadas imediatamente no banco atual. "
+                "O comando `/mal_filtro_toggle` continua disponível."
+            )
+        )
+        self.add_item(container)
+
+
+
+class MalListaView(discord.ui.LayoutView):
+    """Lista pública e paginada dos usuários MAL monitorados nesta guild."""
+
+    ITENS_POR_PAGINA = 10
+
+    def __init__(self, guild_id: int, pagina: int = 0):
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.pagina = max(0, pagina)
+        self._montar()
+
+    def _montar(self):
+        usuarios = carregar_usuarios(self.guild_id)
+        total = len(usuarios)
+        total_paginas = max(1, (total + self.ITENS_POR_PAGINA - 1) // self.ITENS_POR_PAGINA)
+        self.pagina = min(self.pagina, total_paginas - 1)
+
+        inicio = self.pagina * self.ITENS_POR_PAGINA
+        fim = inicio + self.ITENS_POR_PAGINA
+        usuarios_pagina = usuarios[inicio:fim]
+
+        if usuarios_pagina:
+            linhas = [
+                f"**{indice}.** [{username}](https://myanimelist.net/profile/{username})"
+                for indice, username in enumerate(usuarios_pagina, start=inicio + 1)
+            ]
+            descricao = "\n".join(linhas)
+        else:
+            descricao = "Nenhum usuário está sendo monitorado nesta guild. Use `/mal_entrar` para adicionar um perfil."
+
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("# 📋 Usuários monitorados"),
+            discord.ui.TextDisplay(descricao),
+            accent_color=0x2E51A2,
+        )
+        container.add_item(discord.ui.Separator())
+
+        if total:
+            rodape = (
+                f"**{total}** usuário(s) monitorado(s) · "
+                f"Página **{self.pagina + 1}/{total_paginas}**"
+            )
+        else:
+            rodape = "Nenhum usuário cadastrado"
+
+        container.add_item(discord.ui.TextDisplay(f"-# {rodape}"))
+
+        controles = discord.ui.ActionRow()
+
+        anterior = discord.ui.Button(
+            label="Anterior",
+            emoji="◀️",
+            style=discord.ButtonStyle.secondary,
+            disabled=(self.pagina == 0 or total == 0),
+            custom_id=f"mal:lista:anterior:{self.guild_id}:{self.pagina}",
+        )
+
+        async def ir_anterior(interaction: discord.Interaction):
+            await interaction.response.edit_message(
+                view=MalListaView(self.guild_id, self.pagina - 1)
+            )
+
+        anterior.callback = ir_anterior
+        controles.add_item(anterior)
+
+        indicador = discord.ui.Button(
+            label=f"{self.pagina + 1}/{total_paginas}",
+            style=discord.ButtonStyle.secondary,
+            disabled=True,
+        )
+        controles.add_item(indicador)
+
+        proximo = discord.ui.Button(
+            label="Próxima",
+            emoji="▶️",
+            style=discord.ButtonStyle.secondary,
+            disabled=(self.pagina >= total_paginas - 1 or total == 0),
+            custom_id=f"mal:lista:proxima:{self.guild_id}:{self.pagina}",
+        )
+
+        async def ir_proxima(interaction: discord.Interaction):
+            await interaction.response.edit_message(
+                view=MalListaView(self.guild_id, self.pagina + 1)
+            )
+
+        proximo.callback = ir_proxima
+        controles.add_item(proximo)
+
+        atualizar = discord.ui.Button(
+            label="Atualizar",
+            emoji="🔄",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"mal:lista:atualizar:{self.guild_id}:{self.pagina}",
+        )
+
+        async def atualizar_lista(interaction: discord.Interaction):
+            # Reconsulta o banco para refletir entradas e remoções recentes.
+            await interaction.response.edit_message(
+                view=MalListaView(self.guild_id, self.pagina)
+            )
+
+        atualizar.callback = atualizar_lista
+        controles.add_item(atualizar)
+
+        container.add_item(controles)
+        self.add_item(container)
+
+
+class MalStatusView(discord.ui.LayoutView):
+    """Painel V2 de diagnóstico do monitoramento MAL."""
+
+    def __init__(self, cog: "MalTrackerCog", guild_id: int, owner_id: int):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self._montar()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Este painel foi aberto por outro administrador. Use `/mal_status` para abrir o seu.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _montar(self):
+        usuarios = carregar_usuarios(self.guild_id)
+        total_anime = 0
+        total_manga = 0
+        linhas_usuarios = []
+
+        for username in usuarios:
+            snaps_anime = carregar_snapshots(username, "anime")
+            snaps_manga = carregar_snapshots(username, "manga")
+            total_anime += len(snaps_anime)
+            total_manga += len(snaps_manga)
+
+            if username in self.cog._sync_em_andamento:
+                situacao = "⏳ sincronizando lista completa"
+            else:
+                situacao = f"🎬 {len(snaps_anime)} animes · 📚 {len(snaps_manga)} mangás"
+            linhas_usuarios.append(f"• **{username}** — {situacao}")
+
+        proxima = self.cog.monitorar_loop.next_iteration
+        proxima_str = f"<t:{int(proxima.timestamp())}:R>" if proxima else "Não agendado"
+        loop_status = "🟢 Em execução" if self.cog.monitorar_loop.is_running() else "🔴 Parado"
+
+        canal_id = get_config(self.guild_id, "canal_mal")
+        canal_str = f"<#{canal_id}>" if canal_id else "Não configurado"
+
+        if linhas_usuarios:
+            limite = 12
+            usuarios_str = "\n".join(linhas_usuarios[:limite])
+            if len(linhas_usuarios) > limite:
+                usuarios_str += f"\n-# E mais {len(linhas_usuarios) - limite} usuário(s)."
+        else:
+            usuarios_str = "Nenhum usuário monitorado nesta guild."
+
+        texto = (
+            "# 📊 MAL Tracker — Status administrativo\n"
+            f"**Monitoramento:** {loop_status}\n"
+            f"**Próxima verificação:** {proxima_str}\n"
+            f"**Canal de relatórios:** {canal_str}\n\n"
+            "## Visão geral\n"
+            f"**Usuários monitorados:** {len(usuarios)}\n"
+            f"**Snapshots de anime:** {total_anime}\n"
+            f"**Snapshots de mangá:** {total_manga}\n"
+            f"**Sincronizações em andamento:** {len(self.cog._sync_em_andamento)}\n\n"
+            "## Usuários desta guild\n"
+            f"{usuarios_str}"
+        )
+
+        container = discord.ui.Container(
+            discord.ui.TextDisplay(texto),
+            accent_color=0x2E51A2,
+        )
+        container.add_item(discord.ui.Separator())
+
+        linha = discord.ui.ActionRow()
+        atualizar = discord.ui.Button(
+            label="Atualizar painel",
+            style=discord.ButtonStyle.primary,
+            emoji="🔄",
+            custom_id=f"mal:status:atualizar:{self.guild_id}",
+        )
+
+        async def atualizar_painel(interaction: discord.Interaction):
+            await interaction.response.edit_message(
+                view=MalStatusView(self.cog, self.guild_id, self.owner_id)
+            )
+
+        atualizar.callback = atualizar_painel
+        linha.add_item(atualizar)
+        container.add_item(linha)
+        container.add_item(
+            discord.ui.TextDisplay(
+                "-# Os números de snapshots são lidos do banco existente; "
+                "nenhuma tabela ou registro é criado por este painel."
+            )
+        )
+        self.add_item(container)
+
+
+
+class MalRelatorioConfirmView(discord.ui.LayoutView):
+    """Confirmação V2 para executar manualmente a coleta e o envio do relatório."""
+
+    def __init__(self, cog, guild_id: int, owner_id: int):
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self._montar()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Somente quem abriu este painel pode confirmar ou cancelar o relatório.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _montar(self):
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("# 📊 Gerar relatório MAL"),
+            discord.ui.TextDisplay(
+                "Esta ação executará uma verificação manual dos perfis desta guild "
+                "e enviará as atualizações encontradas no canal configurado."
+            ),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(
+                "**O que vai acontecer?**\n"
+                "- Consultar as listas monitoradas desta guild.\n"
+                "- Comparar os dados com os snapshots existentes.\n"
+                "- Enviar os cards e imagens PNG pelo fluxo atual.\n\n"
+                "A fiscalização automática não será alterada."
+            ),
+            accent_color=0x2E51A2,
+        )
+        row = discord.ui.ActionRow()
+        confirmar = discord.ui.Button(
+            label="Executar relatório",
+            style=discord.ButtonStyle.success,
+            emoji="📨",
+        )
+        cancelar = discord.ui.Button(
+            label="Cancelar",
+            style=discord.ButtonStyle.secondary,
+            emoji="✖️",
+        )
+        confirmar.callback = self._confirmar
+        cancelar.callback = self._cancelar
+        row.add_item(confirmar)
+        row.add_item(cancelar)
+        container.add_item(row)
+        self.add_item(container)
+
+    async def _confirmar(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        mudancas = await self.cog._coletar_mudancas(self.guild_id)
+        if not mudancas:
+            resultado = discord.ui.LayoutView(timeout=60)
+            resultado.add_item(discord.ui.Container(
+                discord.ui.TextDisplay("# ✅ Verificação concluída"),
+                discord.ui.TextDisplay(
+                    "Nenhuma atualização nova foi encontrada desde a última verificação."
+                ),
+                accent_color=0x2E9D62,
+            ))
+            await interaction.followup.send(view=resultado, ephemeral=True)
+            return
+
+        canal_id = get_config(self.guild_id, "canal_mal")
+        canal = self.cog.bot.get_channel(canal_id) if canal_id else None
+        if canal is None:
+            resultado = discord.ui.LayoutView(timeout=60)
+            resultado.add_item(discord.ui.Container(
+                discord.ui.TextDisplay("# ⚠️ Canal não configurado"),
+                discord.ui.TextDisplay(
+                    "Não encontrei o canal de relatórios desta guild. "
+                    "Configure-o usando `/config_canal` e tente novamente."
+                ),
+                accent_color=0xD69E36,
+            ))
+            await interaction.followup.send(view=resultado, ephemeral=True)
+            return
+
+        total = await self.cog._enviar_relatorio(canal, mudancas)
+        resultado = discord.ui.LayoutView(timeout=60)
+        resultado.add_item(discord.ui.Container(
+            discord.ui.TextDisplay("# ✅ Relatório enviado"),
+            discord.ui.TextDisplay(
+                f"Foram enviadas **{total} atualização(ões)** para "
+                f"{canal.mention}."
+            ),
+            accent_color=0x2E9D62,
+        ))
+        await interaction.followup.send(view=resultado, ephemeral=True)
+
+    async def _cancelar(self, interaction: discord.Interaction):
+        resultado = discord.ui.LayoutView(timeout=60)
+        resultado.add_item(discord.ui.Container(
+            discord.ui.TextDisplay("# ↩️ Relatório cancelado"),
+            discord.ui.TextDisplay("Nenhuma verificação manual foi iniciada."),
+            accent_color=0x5865F2,
+        ))
+        await interaction.response.edit_message(view=resultado)
+
+
+class MalFiltroToggleConfirmView(discord.ui.LayoutView):
+    """Confirma uma alteração individual de filtro, mantendo a função SQLite original."""
+
+    def __init__(
+        self,
+        guild_id: int,
+        owner_id: int,
+        tipo: str,
+        status_real: str,
+        label: str,
+    ):
+        super().__init__(timeout=120)
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.tipo = tipo
+        self.status_real = status_real
+        self.label = label
+        self._montar()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Somente quem abriu este painel pode alterar este filtro.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _montar(self):
+        filtros = carregar_filtros(self.guild_id)
+        ativo = self.status_real in filtros[self.tipo]
+        estado = "ATIVO" if ativo else "INATIVO"
+        acao = "desativar" if ativo else "ativar"
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("# 🎛️ Alterar filtro de monitoramento"),
+            discord.ui.TextDisplay(
+                f"**Categoria:** {'Anime' if self.tipo == 'anime' else 'Mangá'}\n"
+                f"**Status:** {self.label}\n"
+                f"**Estado atual:** {'🟢' if ativo else '⚪'} {estado}"
+            ),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(
+                f"Confirme para **{acao}** este status nos relatórios desta guild. "
+                "A alteração será salva imediatamente."
+            ),
+            accent_color=0x2E51A2,
+        )
+        row = discord.ui.ActionRow()
+        confirmar = discord.ui.Button(
+            label=f"Confirmar {'desativação' if ativo else 'ativação'}",
+            style=discord.ButtonStyle.success,
+            emoji="✔️",
+        )
+        cancelar = discord.ui.Button(
+            label="Cancelar",
+            style=discord.ButtonStyle.secondary,
+            emoji="✖️",
+        )
+        confirmar.callback = self._confirmar
+        cancelar.callback = self._cancelar
+        row.add_item(confirmar)
+        row.add_item(cancelar)
+        container.add_item(row)
+        self.add_item(container)
+
+    async def _confirmar(self, interaction: discord.Interaction):
+        habilitado = toggle_filtro(self.guild_id, self.tipo, self.status_real)
+        resultado = discord.ui.LayoutView(timeout=60)
+        resultado.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(
+                "# ✅ Filtro ativado" if habilitado else "# ⚪ Filtro desativado"
+            ),
+            discord.ui.TextDisplay(
+                f"O status **{self.label}** de "
+                f"**{'Anime' if self.tipo == 'anime' else 'Mangá'}** foi "
+                f"{'habilitado' if habilitado else 'desabilitado'} nesta guild."
+            ),
+            accent_color=0x2E9D62 if habilitado else 0x5865F2,
+        ))
+        await interaction.response.edit_message(view=resultado)
+        print(
+            f"[MAL Tracker] Status '{self.status_real}' ({self.tipo}) "
+            f"{'habilitado' if habilitado else 'desabilitado'} por "
+            f"{interaction.user} na guild {self.guild_id}."
+        )
+
+    async def _cancelar(self, interaction: discord.Interaction):
+        resultado = discord.ui.LayoutView(timeout=60)
+        resultado.add_item(discord.ui.Container(
+            discord.ui.TextDisplay("# ↩️ Alteração cancelada"),
+            discord.ui.TextDisplay("O filtro permaneceu com a configuração anterior."),
+            accent_color=0x5865F2,
+        ))
+        await interaction.response.edit_message(view=resultado)
+
+
 class MalTrackerCog(commands.Cog):
     """Monitora listas de anime e mangá do MyAnimeList e envia relatórios horários."""
 
@@ -670,83 +1279,6 @@ class MalTrackerCog(commands.Cog):
             await asyncio.sleep(PAUSA_PAGINACAO)
 
         print(f"[MAL Tracker] ✅ Sync completo de '{username}' ({tipo}): {total} itens.")
-
-    async def _backfill_nsfw_usuario(self, username: str) -> tuple[int, int]:
-        """
-        Sincronização adicional, sob demanda, pra preencher no banco os itens
-        NSFW (nsfw=gray/black) que a API omitia da lista ANTES da correção do
-        parâmetro nsfw=true em _buscar_lista (confirmado em 2026-09 com títulos
-        como Apocalypse Hotel, Lycoris Recoil, Sayonara Lara, Prison School e
-        Kanashimi no Belladonna).
-
-        Só insere itens que AINDA NÃO estão em mal_snapshots — não sobrescreve
-        nada já sincronizado, e não refaz a sincronização completa inteira.
-        Usuários novos daqui pra frente já recebem esses itens automaticamente
-        via _sincronizar_lista_completa normal (que já usa nsfw=true agora),
-        então este backfill só é necessário pra quem já tinha snapshots ANTES
-        da correção.
-
-        Itens preenchidos aqui entram como BASELINE (igual sync inicial): não
-        disparam relatório retroativo de atualizações antigas — só passam a
-        ser comparados/rastreados a partir do próximo loop horário.
-
-        Retorna (novos_anime, novos_manga).
-        """
-        if username in self._sync_em_andamento:
-            print(f"[MAL Tracker] '{username}' já em sync, pulando backfill NSFW.")
-            return (0, 0)
-
-        self._sync_em_andamento.add(username)
-        resultado = {"anime": 0, "manga": 0}
-        try:
-            for tipo in ("anime", "manga"):
-                snaps_existentes = carregar_snapshots(username, tipo)
-                offset = 0
-
-                while True:
-                    pagina = await self._buscar_lista(username, tipo, limite=LIMITE_PAGINA, offset=offset)
-                    if pagina is None:
-                        print(f"[MAL Tracker] ⚠️  Backfill NSFW de '{username}' ({tipo}) interrompido no offset={offset}.")
-                        break
-                    if not pagina:
-                        break
-
-                    faltantes = [item for item in pagina if str(item["node"]["id"]) not in snaps_existentes]
-                    if faltantes:
-                        upserts = [
-                            (
-                                str(item["node"]["id"]),
-                                self._snapshot(item["list_status"], tipo),
-                                item["list_status"].get("updated_at", ""),
-                            )
-                            for item in faltantes
-                        ]
-                        salvar_snapshots_em_lote(username, tipo, upserts)
-
-                        upserts_progresso = [
-                            (str(item["node"]["id"]), "", "", 0, 0, 0, 0, _duracao_min_do_node(item["node"]))
-                            for item in faltantes
-                        ]
-                        salvar_progresso_mensal_em_lote(username, tipo, upserts_progresso)
-
-                        resultado[tipo] += len(faltantes)
-                        for item in faltantes:
-                            print(
-                                f"[MAL Tracker]    [{username}] Backfill NSFW: "
-                                f"'{item['node']['title']}' ({tipo}/{item['node']['id']}) adicionado como baseline."
-                            )
-
-                    offset += len(pagina)
-                    if len(pagina) < LIMITE_PAGINA:
-                        break
-
-                    await asyncio.sleep(PAUSA_PAGINACAO)
-
-                print(f"[MAL Tracker] ✅ Backfill NSFW de '{username}' ({tipo}): {resultado[tipo]} item(ns) novo(s).")
-        finally:
-            self._sync_em_andamento.discard(username)
-
-        return (resultado["anime"], resultado["manga"])
 
     async def _sincronizar_usuario_completo(self, username: str):
         """
@@ -1480,70 +2012,126 @@ class MalTrackerCog(commands.Cog):
     async def mal_entrar(self, interaction: discord.Interaction, username: str):
         await interaction.response.defer(ephemeral=True)
         guild_id = interaction.guild_id
-        usuarios = carregar_usuarios(guild_id)
+        username = username.strip()
 
-        if username.lower() in [u.lower() for u in usuarios]:
-            await interaction.followup.send(f"⚠️ O usuário `{username}` já está na lista.", ephemeral=True)
+        if not username:
+            await interaction.followup.send(
+                view=MalEntradaView("(vazio)", "Nome de usuário inválido", "Informe seu nome de usuário do MyAnimeList.", False),
+                ephemeral=True,
+            )
             return
 
-        # Valida que a lista existe e é pública
+        usuarios = carregar_usuarios(guild_id)
+        username_existente = next((u for u in usuarios if u.lower() == username.lower()), None)
+        if username_existente:
+            await interaction.followup.send(
+                view=MalEntradaView(
+                    username_existente,
+                    "Perfil já cadastrado",
+                    "Este perfil já está na lista de monitoramento desta comunidade. Nenhuma alteração foi feita.",
+                    False,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        # Valida que a lista existe e é pública antes de gravar o cadastro.
         teste = await self._buscar_lista(username, "anime", limite=1)
         if teste is None:
             await interaction.followup.send(
-                f"❌ Não consegui acessar a lista de `{username}`. Verifique o nome e se a lista é pública.",
-                ephemeral=True
+                view=MalEntradaView(
+                    username,
+                    "Não foi possível validar o perfil",
+                    "Não consegui acessar a lista. Confira a grafia do usuário e se a lista do MyAnimeList está pública.",
+                    False,
+                ),
+                ephemeral=True,
             )
             return
 
         salvar_usuario(guild_id, username)
 
-        aviso_avatar = "\n🖼️ Para aparecer com foto nos cards, use `/mal_avatar`."
-
-        # Se for a primeira vez deste username em qualquer guild, dispara sync completo
-        if not usuario_tem_snapshots(username):
+        # Se for a primeira vez deste username em qualquer guild, dispara sync completo.
+        sincronizando = not usuario_tem_snapshots(username)
+        if sincronizando:
             asyncio.create_task(self._sincronizar_usuario_completo(username))
-            await interaction.followup.send(
-                f"✅ `{username}` adicionado! Estou sincronizando a lista completa em segundo plano "
-                f"(pode levar alguns minutos dependendo do tamanho da lista). "
-                f"As notificações começam após a sincronização." + aviso_avatar,
-                ephemeral=True
-            )
-        else:
-            await interaction.followup.send(
-                f"✅ `{username}` adicionado ao monitoramento! Será incluído no próximo relatório."
-                + aviso_avatar,
-                ephemeral=True
-            )
+        titulo = "Perfil adicionado ao monitoramento"
+        descricao = "O cadastro foi salvo com sucesso."
 
+        await interaction.followup.send(
+            view=MalEntradaView(username, titulo, descricao, True, sincronizando),
+            ephemeral=True,
+        )
         print(f"[MAL Tracker] '{username}' adicionado por {interaction.user} na guild {guild_id}.")
 
-    @app_commands.command(name="mal_sair", description="Remove um usuário do MAL do monitoramento.")
-    @app_commands.describe(username="Nome de usuário no MyAnimeList a remover")
+    async def mal_sair_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        """Sugere apenas perfis cadastrados na guild em que o comando foi usado."""
+        if interaction.guild_id is None:
+            return []
+
+        termo = current.casefold().strip()
+        usuarios = carregar_usuarios(interaction.guild_id)
+        correspondencias = [
+            usuario for usuario in usuarios
+            if termo in usuario.casefold()
+        ]
+        return [
+            app_commands.Choice(name=usuario[:100], value=usuario)
+            for usuario in correspondencias[:25]
+        ]
+
+    @app_commands.command(name="mal_sair", description="Remove um perfil do monitoramento desta guild.")
+    @app_commands.describe(username="Pesquise e selecione um perfil cadastrado nesta guild")
+    @app_commands.autocomplete(username=mal_sair_autocomplete)
     async def mal_sair(self, interaction: discord.Interaction, username: str):
         guild_id = interaction.guild_id
-        usuarios = carregar_usuarios(guild_id)
-
-        if username.lower() not in [u.lower() for u in usuarios]:
-            await interaction.response.send_message(f"⚠️ `{username}` não está na lista.", ephemeral=True)
+        if guild_id is None:
+            await interaction.response.send_message(
+                "Este comando só pode ser usado dentro de um servidor.",
+                ephemeral=True,
+            )
             return
 
-        remover_usuario(guild_id, username)
-        await interaction.response.send_message(f"✅ `{username}` removido do monitoramento.", ephemeral=True)
-        print(f"[MAL Tracker] '{username}' removido por {interaction.user} na guild {guild_id}.")
+        # Validação final no banco: nunca aceita um username de outra guild.
+        usuarios = carregar_usuarios(guild_id)
+        username_real = next(
+            (u for u in usuarios if u.lower() == username.lower()),
+            None,
+        )
+
+        if username_real is None:
+            view = discord.ui.LayoutView(timeout=60)
+            view.add_item(discord.ui.Container(
+                discord.ui.TextDisplay("# ⚠️ Perfil não encontrado"),
+                discord.ui.TextDisplay(
+                    "Esse perfil não está cadastrado no monitoramento desta guild. "
+                    "Pesquise novamente entre as sugestões disponíveis."
+                ),
+                accent_color=0xD69E36,
+            ))
+            await interaction.response.send_message(view=view, ephemeral=True)
+            return
+
+        view = MalSairConfirmView(self, guild_id, username_real, interaction.user.id)
+        await interaction.response.send_message(view=view, ephemeral=True)
 
     @app_commands.command(name="mal_lista", description="Mostra todos os usuários sendo monitorados.")
     async def mal_lista(self, interaction: discord.Interaction):
         usuarios = carregar_usuarios(interaction.guild_id)
         if not usuarios:
             await interaction.response.send_message(
-                "📋 Nenhum usuário na lista ainda. Use `/mal_entrar` para se adicionar!", ephemeral=True
+                "📋 Nenhum usuário na lista ainda. Use `/mal_entrar` para se adicionar!",
+                ephemeral=True,
             )
             return
 
-        linhas = "\n".join(f"• [{u}](https://myanimelist.net/profile/{u})" for u in usuarios)
-        embed  = discord.Embed(title="📋 Usuários monitorados", description=linhas, color=0x2E51A2)
-        embed.set_footer(text=f"{len(usuarios)} usuário(s)")
-        await interaction.response.send_message(embed=embed)
+        view = MalListaView(interaction.guild_id)
+        await interaction.response.send_message(view=view)
+
 
     @app_commands.command(
         name="mal_avatar",
@@ -1603,14 +2191,35 @@ class MalTrackerCog(commands.Cog):
         preview_buffer.seek(0)
         arquivo_preview = discord.File(preview_buffer, filename=f"avatar_{username_real}.jpg")
 
-        embed = discord.Embed(
-            title="🖼️ Avatar atualizado",
-            description=f"Avatar de `{username_real}` definido manualmente por {interaction.user.mention}.",
-            color=0x2E51A2
+        view = discord.ui.LayoutView(timeout=180)
+        container = discord.ui.Container(
+            discord.ui.Section(
+                discord.ui.TextDisplay("# 🖼️ Avatar atualizado"),
+                discord.ui.TextDisplay(
+                    f"O avatar de **{username_real}** foi atualizado com sucesso.\n"
+                    f"Alteração realizada por {interaction.user.mention}."
+                ),
+                accessory=discord.ui.Thumbnail(
+                    media=discord.UnfurledMediaItem(url=f"attachment://avatar_{username_real}.jpg")
+                ),
+            ),
+            accent_color=0x2E51A2,
         )
-        embed.set_thumbnail(url=f"attachment://avatar_{username_real}.jpg")
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(
+            "A nova imagem já está salva e será utilizada nos próximos cards e relatórios."
+        ))
+        row = discord.ui.ActionRow()
+        row.add_item(discord.ui.Button(
+            label="Abrir perfil no MyAnimeList",
+            style=discord.ButtonStyle.link,
+            url=f"https://myanimelist.net/profile/{username_real}",
+            emoji="🔗",
+        ))
+        container.add_item(row)
+        view.add_item(container)
 
-        await interaction.followup.send(embed=embed, file=arquivo_preview, ephemeral=True)
+        await interaction.followup.send(view=view, file=arquivo_preview, ephemeral=True)
         print(f"[MAL Tracker] Avatar de '{username_real}' definido manualmente por {interaction.user} na guild {guild_id}.")
 
     # ──────────────────────────────────────────
@@ -1623,23 +2232,13 @@ class MalTrackerCog(commands.Cog):
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def mal_filtros(self, interaction: discord.Interaction):
-        filtros = carregar_filtros(interaction.guild_id)
+        view = MalFiltrosView(interaction.guild_id, interaction.user.id)
+        await interaction.response.send_message(view=view, ephemeral=True)
 
-        def listar(ativos: list[str], rotulos: dict) -> str:
-            return "\n".join(
-                f"{'✅' if s in ativos else '❌'} {label} (`{s}`)"
-                for s, label in rotulos.items()
-            )
-
-        embed = discord.Embed(title="🎛️ Filtros de Status — MAL Tracker", color=0x2E51A2)
-        embed.add_field(name="🎬 Anime", value=listar(filtros["anime"], ROTULOS_ANIME), inline=True)
-        embed.add_field(name="📚 Mangá", value=listar(filtros["manga"], ROTULOS_MANGA), inline=True)
-        embed.set_footer(text="Use /mal_filtro_toggle para habilitar ou desabilitar um status.")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(
         name="mal_filtro_toggle",
-        description="[Admin] Habilita ou desabilita um status no monitoramento."
+        description="[Admin] Abre uma confirmação para alterar um filtro de status."
     )
     @app_commands.describe(tipo="Anime ou mangá", status="Status a alternar")
     @app_commands.choices(
@@ -1657,6 +2256,13 @@ class MalTrackerCog(commands.Cog):
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def mal_filtro_toggle(self, interaction: discord.Interaction, tipo: str, status: str):
+        if interaction.guild_id is None:
+            await interaction.response.send_message(
+                "Este comando só pode ser usado dentro de um servidor.",
+                ephemeral=True,
+            )
+            return
+
         mapa = {
             "watching_reading": {"anime": "watching",      "manga": "reading"},
             "completed":        {"anime": "completed",     "manga": "completed"},
@@ -1665,102 +2271,47 @@ class MalTrackerCog(commands.Cog):
             "plan_to":          {"anime": "plan_to_watch", "manga": "plan_to_read"},
         }
         status_real = mapa[status][tipo]
-        rotulos     = ROTULOS_ANIME if tipo == "anime" else ROTULOS_MANGA
-        label       = rotulos.get(status_real, status_real)
+        rotulos = ROTULOS_ANIME if tipo == "anime" else ROTULOS_MANGA
+        label = rotulos.get(status_real, status_real)
 
-        habilitado = toggle_filtro(interaction.guild_id, tipo, status_real)
-        acao = "habilitado ✅" if habilitado else "desabilitado ❌"
-        await interaction.response.send_message(
-            f"**{label}** ({tipo}) foi **{acao}** no monitoramento.", ephemeral=True
+        view = MalFiltroToggleConfirmView(
+            interaction.guild_id,
+            interaction.user.id,
+            tipo,
+            status_real,
+            label,
         )
-        print(f"[MAL Tracker] Status '{status_real}' ({tipo}) {acao} por {interaction.user}.")
+        await interaction.response.send_message(view=view, ephemeral=True)
 
     # ──────────────────────────────────────────
     #  Comandos — admin
     # ──────────────────────────────────────────
 
-    @app_commands.command(name="mal_relatorio", description="[Admin] Força o envio imediato do relatório MAL.")
+    @app_commands.command(
+        name="mal_relatorio",
+        description="[Admin] Abre o painel para gerar um relatório MAL manual."
+    )
     @app_commands.checks.has_permissions(administrator=True)
     async def mal_relatorio(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        mudancas = await self._coletar_mudancas(interaction.guild_id)
-
-        if not mudancas:
-            await interaction.followup.send("✅ Nenhuma atualização nova desde a última verificação.", ephemeral=True)
-            return
-
-        canal_id = get_config(interaction.guild_id, "canal_mal")
-        canal    = self.bot.get_channel(canal_id) if canal_id else None
-        if canal is None:
-            await interaction.followup.send(
-                "❌ Canal do MAL não configurado. Use `/config_canal` para definir.", ephemeral=True
+        if interaction.guild_id is None:
+            await interaction.response.send_message(
+                "Este comando só pode ser usado dentro de um servidor.",
+                ephemeral=True,
             )
             return
 
-        total = await self._enviar_relatorio(canal, mudancas)
-        await interaction.followup.send(
-            f"✅ Relatório enviado com **{total}** atualização(ões).", ephemeral=True
+        view = MalRelatorioConfirmView(
+            self,
+            interaction.guild_id,
+            interaction.user.id,
         )
-
-    @app_commands.command(
-        name="mal_sincronizar_nsfw",
-        description="[Admin] Preenche no banco itens NSFW que a API omitia antes da correção (rodar uma vez)."
-    )
-    @app_commands.describe(
-        username="Apenas este usuário (opcional). Se omitido, roda para todos os monitorados nesta guild."
-    )
-    @app_commands.checks.has_permissions()
-    async def mal_sincronizar_nsfw(self, interaction: discord.Interaction, username: str | None = None):
-        await interaction.response.defer(ephemeral=True)
-
-        if username:
-            usuarios_alvo = carregar_usuarios(interaction.guild_id)
-            username_real = next((u for u in usuarios_alvo if u.lower() == username.lower()), None)
-            if username_real is None:
-                await interaction.followup.send(f"⚠️ `{username}` não está na lista desta guild.", ephemeral=True)
-                return
-            alvos = [username_real]
-        else:
-            alvos = carregar_usuarios(interaction.guild_id)
-            if not alvos:
-                await interaction.followup.send("📋 Nenhum usuário monitorado nesta guild.", ephemeral=True)
-                return
-
-        await interaction.followup.send(
-            f"🔄 Iniciando backfill NSFW em segundo plano para **{len(alvos)}** usuário(s). "
-            f"Cada usuário pode levar de minutos a horas, dependendo do tamanho da lista "
-            f"(paginação respeita o rate limit do MAL). Acompanhe pelo console/log.",
-            ephemeral=True
-        )
-
-        async def rodar_todos():
-            for u in alvos:
-                novos_anime, novos_manga = await self._backfill_nsfw_usuario(u)
-                print(f"[MAL Tracker] Backfill NSFW de '{u}' concluído: {novos_anime} anime, {novos_manga} mangá.")
-
-        asyncio.create_task(rodar_todos())
-        print(f"[MAL Tracker] {interaction.user} disparou backfill NSFW para: {', '.join(alvos)}.")
+        await interaction.response.send_message(view=view, ephemeral=True)
 
     @app_commands.command(name="mal_status", description="[Admin] Mostra o status atual do monitoramento MAL.")
     @app_commands.checks.has_permissions(administrator=True)
     async def mal_status(self, interaction: discord.Interaction):
-        proxima  = self.monitorar_loop.next_iteration
-        prox_str = f"<t:{int(proxima.timestamp())}:R>" if proxima else "desconhecido"
-
-        usuarios = carregar_usuarios(interaction.guild_id)
-
-        linhas_usuarios = []
-        for u in usuarios:
-            snaps_anime = carregar_snapshots(u, "anime")
-            snaps_manga = carregar_snapshots(u, "manga")
-            em_sync     = "⏳ sincronizando..." if u in self._sync_em_andamento else f"{len(snaps_anime)} animes, {len(snaps_manga)} mangás"
-            linhas_usuarios.append(f"• `{u}` — {em_sync}")
-        usuarios_str = "\n".join(linhas_usuarios) if linhas_usuarios else "nenhum"
-
-        embed = discord.Embed(title="📊 MAL Tracker — Status", color=0x2E51A2)
-        embed.add_field(name="Próximo relatório",    value=prox_str,    inline=False)
-        embed.add_field(name="Usuários monitorados", value=usuarios_str, inline=False)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        view = MalStatusView(self, interaction.guild_id, interaction.user.id)
+        await interaction.response.send_message(view=view, ephemeral=True)
 
 
 async def setup(bot: commands.Bot):

@@ -2,6 +2,9 @@
 Quest pessoal de anime: /anime_aleatorio, reroll, compra de cooldown, /anime_quests,
 /anime_abandonar, /anime_mural e a verificação das quests aceitas (inclusive as de origem
 'guilda', criadas pelo anime_pedido.py).
+
+A oferta da quest usa Discord Components V2 (discord.py 2.6+): banner no topo, informações
+em texto com a capa à direita e os botões Aceitar / Recusar / Reroll dentro do próprio card.
 """
 import asyncio
 import math
@@ -14,6 +17,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.utils.anime_utils import (
+    BANNER_QUEST,
     COR_EMBED,
     DB_PATH,
     DURACOES,
@@ -25,7 +29,10 @@ from cogs.utils.anime_utils import (
     TABLE,
     AnimeUtils,
     _agora,
+    _anexos,
     _calcular_oferta,
+    _container_quest,
+    _dados_card,
     _embed_quest,
     _fmt_data,
     _fmt_dias_restantes,
@@ -34,6 +41,7 @@ from cogs.utils.anime_utils import (
     _mal_registrado_no_servidor,
     _max_quests,
     _raids_ativas,
+    _rodape_quest,
     _status_do_snapshot,
     _usuario_registrado,
 )
@@ -43,6 +51,11 @@ from cogs.utils.modificadores import DECADAS, GENEROS, obter_modificadores
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 COOLDOWN_HORAS = 12           # intervalo entre pedidos de quest (conta desde o pedido)
 TEMPO_PARA_ACEITAR = 600      # segundos até a oferta expirar (renova a cada clique)
+
+# Cores da barra lateral do card em cada estado da oferta
+COR_ACEITA = 0x57F287
+COR_RECUSADA = 0xED4245
+COR_EXPIRADA = 0x95A5A6
 
 # Filtros pagos do /anime_aleatorio: cada um custa o valor abaixo (os dois juntos somam).
 # O débito acontece quando a oferta é criada (anime encontrado); se nenhum anime servir,
@@ -439,7 +452,8 @@ def _embed_oferta(anime: dict, minutos: int, recompensa: int, prazo: int,
                   ultima: str | None, mult_nota: float = 1.0, recusas: int = 0,
                   filtros: list[str] | None = None, custo: int = 0,
                   rerolls: int = 0, mods=None) -> discord.Embed:
-    """Embed da oferta de quest pessoal (o base de anime_utils + contagem de rerolls)."""
+    """Embed da oferta de quest no formato antigo. Não é mais usado pela oferta (que agora é um
+    card Components V2, ver QuestView); fica aqui só por compatibilidade com quem importar."""
     return _embed_quest(anime, minutos, recompensa, prazo, ultima, mult_nota, recusas,
                         filtros, custo, rerolls, total_rerolls=len(CUSTOS_REROLL), mods=mods)
 
@@ -475,9 +489,14 @@ def _paginas_mural(rows: list[tuple], por_pagina: int = 8) -> list[discord.Embed
 
 
 # -------------------------------- VIEWS --------------------------------
-class QuestView(discord.ui.View):
+class QuestView(discord.ui.LayoutView):
     """
-    Oferta de quest: Aceitar / Recusar / Reroll.
+    Oferta de quest em Components V2: card com banner + Aceitar / Recusar / Reroll.
+
+    `dados` é o dict do card (ver _dados_card em anime_utils, mais `capa_png` com a capa já
+    pronta para o Thumbnail); o reroll troca ele e o card é remontado por `_montar`. A cada
+    mudança de estado (oferecida, aceita, recusada, expirada) o card inteiro é refeito, já
+    que a mensagem em V2 não usa embed.
 
     `ctx` guarda o que o reroll precisa para sortear de novo com os mesmos critérios:
     usuario, formato, min_eps, max_eps, genero, decada, ids, ultima, filtros,
@@ -486,18 +505,47 @@ class QuestView(discord.ui.View):
     """
 
     def __init__(self, cog: "QuestCog", quest_id: int, discord_id: int,
-                 guild_id: int, embed: discord.Embed, ctx: dict):
+                 guild_id: int, dados: dict, ctx: dict):
         super().__init__(timeout=TEMPO_PARA_ACEITAR)
         self.cog = cog
         self.quest_id = quest_id
         self.discord_id = discord_id
         self.guild_id = guild_id
-        self.embed = embed
+        self.dados = dados
         self.ctx = ctx
         self.rerolls = 0
         self.ocupado = False      # True enquanto um reroll busca outro anime
         self.message: discord.Message | None = None
-        self.reroll.label = f"Reroll ({CUSTOS_REROLL[0]})"
+        self._montar()
+
+    # ---- Montagem do card ----
+    def _montar(self, cor: int = COR_EMBED, rodape: str | None = None, botoes: bool = True):
+        """(Re)monta o card. Com botoes=False sai sem os botões (estados finais)."""
+        self.clear_items()
+
+        acoes = None
+        if botoes:
+            aceitar = discord.ui.Button(
+                label="Aceitar", style=discord.ButtonStyle.success, emoji="✅")
+            aceitar.callback = self._cb_aceitar
+            recusar = discord.ui.Button(
+                label="Recusar", style=discord.ButtonStyle.danger, emoji="✖️")
+            recusar.callback = self._cb_recusar
+            botoes_lista = [aceitar, recusar]
+            if self.rerolls < len(CUSTOS_REROLL):
+                reroll = discord.ui.Button(
+                    label=f"Reroll ({CUSTOS_REROLL[self.rerolls]})",
+                    style=discord.ButtonStyle.secondary, emoji="🎲")
+                reroll.callback = self._cb_reroll
+                botoes_lista.append(reroll)
+            acoes = discord.ui.ActionRow(*botoes_lista)
+
+        if rodape is None:
+            rodape = _rodape_quest(self.ctx["ultima"], self.rerolls, len(CUSTOS_REROLL))
+
+        self.add_item(_container_quest(
+            self.dados, banner=BANNER_QUEST, cor=cor, rodape=rodape, acoes=acoes
+        ))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.discord_id:
@@ -521,13 +569,14 @@ class QuestView(discord.ui.View):
                 "Essa quest não está mais disponível.", ephemeral=True
             )
             return
-        self.embed.color = cor
-        self.embed.set_footer(text=rodape)
+        self._montar(cor=cor, rodape=rodape, botoes=False)
         self.stop()
-        await interaction.response.edit_message(embed=self.embed, view=None)
+        await interaction.response.edit_message(
+            view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
+        )
 
-    @discord.ui.button(label="Aceitar", style=discord.ButtonStyle.success, emoji="✅")
-    async def aceitar(self, interaction: discord.Interaction, button: discord.ui.Button):
+    # ---- Botões ----
+    async def _cb_aceitar(self, interaction: discord.Interaction):
         if await self._bloqueado(interaction):
             return
         expira, motivo = await asyncio.to_thread(_aceitar_quest, self.quest_id)
@@ -540,20 +589,18 @@ class QuestView(discord.ui.View):
             )
             return
         await self._encerrar(
-            interaction, expira is not None, 0x57F287,
-            f"✅ Quest aceita! Marque como Completed no MAL até {_fmt_data(expira)}."
+            interaction, expira is not None, COR_ACEITA,
+            f"Quest aceita! Marque como Completed no MAL até {_fmt_data(expira)}."
             if expira else ""
         )
 
-    @discord.ui.button(label="Recusar", style=discord.ButtonStyle.danger, emoji="✖️")
-    async def recusar(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _cb_recusar(self, interaction: discord.Interaction):
         if await self._bloqueado(interaction):
             return
         ok = await asyncio.to_thread(_fechar_quest, self.quest_id, "recusada")
-        await self._encerrar(interaction, ok, 0xED4245, "✖️ Quest recusada.")
+        await self._encerrar(interaction, ok, COR_RECUSADA, "Quest recusada.")
 
-    @discord.ui.button(label="Reroll", style=discord.ButtonStyle.secondary, emoji="🎲")
-    async def reroll(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _cb_reroll(self, interaction: discord.Interaction):
         if await self._bloqueado(interaction):
             return
         if self.rerolls >= len(CUSTOS_REROLL):
@@ -613,26 +660,27 @@ class QuestView(discord.ui.View):
 
             self.rerolls += 1
             self.ctx["oferecidos"].append(anime["idMal"])
-            self.embed = _embed_oferta(
-                anime, minutos, recompensa, prazo, self.ctx["ultima"], mult_nota, recusas,
-                self.ctx["filtros"], self.ctx["custo_filtros"], self.rerolls,
-                mods=self.ctx.get("mods")
+            self.dados = _dados_card(
+                anime, minutos, recompensa, prazo, mult_nota, recusas,
+                self.ctx["filtros"], self.ctx["custo_filtros"], mods=self.ctx.get("mods")
             )
-            if self.rerolls >= len(CUSTOS_REROLL):
-                self.remove_item(self.reroll)
-            else:
-                self.reroll.label = f"Reroll ({CUSTOS_REROLL[self.rerolls]})"
-            await interaction.edit_original_response(embed=self.embed, view=self)
+            # capa nova: baixa e prepara o quadrado transparente do novo anime
+            self.dados["capa_png"] = await self.cog.util.capa_quadrada(self.dados["capa"])
+            self._montar()
+            await interaction.edit_original_response(
+                view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
+            )
         finally:
             self.ocupado = False
 
     async def on_timeout(self):
         fechou = await asyncio.to_thread(_fechar_quest, self.quest_id, "expirada")
         if fechou and self.message:
-            self.embed.color = 0x95A5A6
-            self.embed.set_footer(text="⌛ Quest expirada (sem resposta).")
+            self._montar(cor=COR_EXPIRADA, rodape="Quest expirada (sem resposta).", botoes=False)
             try:
-                await self.message.edit(embed=self.embed, view=None)
+                await self.message.edit(
+                    view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
+                )
             except discord.HTTPException:
                 pass
 
@@ -942,9 +990,9 @@ class QuestCog(commands.Cog):
 
         filtros = []
         if genero:
-            filtros.append(f"🎭 Gênero: {genero.name}")
+            filtros.append(f"Gênero: {genero.name}")
         if decada:
-            filtros.append(f"📅 Década: {decada.name}")
+            filtros.append(f"Década: {decada.name}")
 
         if anime is None:
             nomes = [n for n in (genero and genero.name, decada and decada.name) if n]
@@ -970,8 +1018,10 @@ class QuestCog(commands.Cog):
             )
             return
 
-        embed = _embed_oferta(anime, minutos, recompensa, prazo, ultima, mult_nota, recusas,
-                              filtros, custo, mods=mods)
+        dados = _dados_card(anime, minutos, recompensa, prazo, mult_nota, recusas,
+                            filtros, custo, mods=mods)
+        # capa pronta para o Thumbnail (quadrado transparente com a capa na proporção original)
+        dados["capa_png"] = await self.util.capa_quadrada(dados["capa"])
         ctx = {
             "usuario": usuario,
             "formato": formato.value,
@@ -986,8 +1036,10 @@ class QuestCog(commands.Cog):
             "mods": mods,
             "oferecidos": [anime["idMal"]],
         }
-        view = QuestView(self, quest_id, discord_id, guild_id, embed, ctx)
-        view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
+        view = QuestView(self, quest_id, discord_id, guild_id, dados, ctx)
+        view.message = await interaction.followup.send(
+            view=view, wait=True, **_anexos(BANNER_QUEST, dados)
+        )
 
     @anime_aleatorio.error
     async def anime_aleatorio_error(
@@ -1001,7 +1053,7 @@ class QuestCog(commands.Cog):
         else:
             raise error
 
-        # ---- /anime_quests ----
+    # ---- /anime_quests ----
     @app_commands.command(
         name="anime_quests",
         description="Mostra suas quests de anime ativas e quando poderá pedir outra."

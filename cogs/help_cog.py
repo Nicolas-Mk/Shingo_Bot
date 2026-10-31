@@ -83,7 +83,7 @@ HELP_CATEGORIAS: dict[str, dict] = {
         "titulo": "Jogos",
         "resumo": "Blackjack apostando flingers.",
         "nota": None,
-        "comandos": ["blackjack"],
+        "comandos": ["blackjack", "jankenpon", "pedra", "papel", "tesoura"],
     },
     "mal": {
         "emoji": "📺",
@@ -102,7 +102,7 @@ HELP_CATEGORIAS: dict[str, dict] = {
             "mal_estudios",
             "mal_mensal", "resumo_mes",
             "mal_filtros", "mal_filtro_toggle", "mal_relatorio",
-            "mal_forcar_favoritos", "mal_sincronizar_nsfw", "mal_estudios_sync",
+            "mal_forcar_favoritos", "mal_estudios_sync",
             "mal_status", "mal_mensal_forcar", "mal_mensal_status",
         ],
     },
@@ -180,81 +180,119 @@ def _formatar_assinatura(cmd: app_commands.Command) -> str:
     return f"/{cmd.name}{sufixo}"
 
 
-def _montar_embed_geral() -> discord.Embed:
-    embed = discord.Embed(
-        title="📖 Central de Ajuda",
-        description=(
-            "Resumo das principais funcionalidades do bot. Escolha uma "
-            "categoria no menu abaixo pra ver os comandos de cada uma.\n\n"
-            "**Moeda do servidor:** flingers 💵 — ganhos trabalhando, "
-            "respondendo desafios de digitação ou (se tiver coragem) "
-            "roubando de outros membros."
-        ),
-        color=COR_EMBED,
-    )
+def _texto_visao_geral() -> str:
+    # Formato compacto para que todas as categorias caibam melhor em uma tela.
+    linhas = [
+        "# 📖 Central de Ajuda",
+        "Resumo das funcionalidades. Escolha uma categoria no menu abaixo.",
+        "",
+        "**Moeda do servidor:** flingers 💵 — ganhos trabalhando, "
+        "respondendo desafios de digitação ou roubando de outros membros.",
+        "",
+    ]
     for dados in HELP_CATEGORIAS.values():
-        embed.add_field(
-            name=f"{dados['emoji']} {dados['titulo']}",
-            value=dados["resumo"],
-            inline=False,
-        )
-    embed.set_footer(text="Comandos marcados [Admin] exigem permissão de administrador.")
-    return embed
+        linhas.append(f"{dados['emoji']} **{dados['titulo']}** — {dados['resumo']}")
+    linhas.extend([
+        "",
+        "-# Comandos marcados [Admin] exigem permissão de administrador.",
+    ])
+    return "\\n".join(linhas)
 
 
-def _montar_embed_categoria(bot: commands.Bot, categoria: str) -> discord.Embed:
+def _texto_categoria(bot: commands.Bot, categoria: str) -> str:
     if categoria not in HELP_CATEGORIAS:
-        return _montar_embed_geral()
+        return _texto_visao_geral()
 
     dados = HELP_CATEGORIAS[categoria]
-    embed = discord.Embed(title=f"{dados['emoji']} {dados['titulo']}", color=COR_EMBED)
+    linhas = [f"# {dados['emoji']} {dados['titulo']}"]
     if dados["nota"]:
-        embed.description = dados["nota"]
+        linhas.extend(["", dados["nota"]])
 
+    comandos_encontrados = []
     for nome in dados["comandos"]:
         cmd = _obter_comando(bot, nome)
         if cmd is None:
-            # Comando não encontrado na árvore (cog desativado, nome
-            # desatualizado etc.) — pula em vez de quebrar a ajuda inteira.
+            # Comando não encontrado na árvore (cog desativado ou nome
+            # desatualizado) — pula sem quebrar a central de ajuda.
             continue
-        embed.add_field(
-            name=_formatar_assinatura(cmd),
-            value=cmd.description or "\u200b",
-            inline=False,
+        comandos_encontrados.append(
+            f"**`{_formatar_assinatura(cmd)}`**\n{cmd.description or 'Sem descrição.'}"
         )
 
-    embed.set_footer(text="Use o menu abaixo pra ver outra categoria.")
-    return embed
+    if comandos_encontrados:
+        linhas.extend(["", "## Comandos", ""])
+        linhas.append("\n\n".join(comandos_encontrados))
+    else:
+        linhas.extend(["", "_Nenhum comando desta categoria está disponível no momento._"])
+
+    linhas.extend([
+        "",
+        "-# Os nomes, descrições e parâmetros são atualizados diretamente da árvore de comandos do bot.",
+    ])
+    return "\n".join(linhas)
 
 
 # ──────────────────────────────────────────────────────────────────
-#  View — menu de seleção de categoria
+#  Components V2 — seletor de categorias e painel de ajuda
 # ──────────────────────────────────────────────────────────────────
 
 class AjudaSelect(discord.ui.Select):
-    def __init__(self):
+    def __init__(self, bot: commands.Bot, categoria_atual: str = "geral"):
+        self.bot = bot
         options = [
-            discord.SelectOption(label="Visão geral", value="geral", emoji="📖"),
-            *[
-                discord.SelectOption(label=dados["titulo"], value=chave, emoji=dados["emoji"])
-                for chave, dados in HELP_CATEGORIAS.items()
-            ],
+            discord.SelectOption(
+                label="Visão geral",
+                value="geral",
+                emoji="📖",
+                default=categoria_atual == "geral",
+                description="Veja um resumo de todas as funcionalidades.",
+            ),
         ]
-        super().__init__(placeholder="Escolha uma categoria...", min_values=1, max_values=1, options=options)
+        options.extend(
+            discord.SelectOption(
+                label=dados["titulo"][:100],
+                value=chave,
+                emoji=dados["emoji"],
+                default=categoria_atual == chave,
+                description=dados["resumo"][:100],
+            )
+            for chave, dados in HELP_CATEGORIAS.items()
+        )
+        super().__init__(
+            placeholder="Escolha uma categoria para explorar...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
 
     async def callback(self, interaction: discord.Interaction):
         categoria = self.values[0]
-        if categoria == "geral":
-            embed = _montar_embed_geral()
-        else:
-            embed = _montar_embed_categoria(interaction.client, categoria)
-        await interaction.response.edit_message(embed=embed, view=self.view)
+        await interaction.response.edit_message(
+            view=AjudaView(self.bot, categoria)
+        )
 
 
-class AjudaView(discord.ui.View):
-    def __init__(self):
+class AjudaView(discord.ui.LayoutView):
+    """Central de ajuda V2; a resposta é ephemeral no comando /ajuda."""
+
+    def __init__(self, bot: commands.Bot, categoria: str = "geral"):
         super().__init__(timeout=180)
-        self.add_item(AjudaSelect())
+        self.bot = bot
+        self.categoria = categoria
+
+        texto = (
+            _texto_visao_geral()
+            if categoria == "geral"
+            else _texto_categoria(bot, categoria)
+        )
+
+        container = discord.ui.Container(
+            discord.ui.TextDisplay(texto),
+            discord.ui.Separator(),
+            discord.ui.ActionRow(AjudaSelect(bot, categoria)),
+            accent_color=COR_EMBED,
+        )
+        self.add_item(container)
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -267,9 +305,15 @@ class HelpCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="ajuda", description="Mostra as principais funcionalidades do bot, por categoria.")
+    @app_commands.command(
+        name="ajuda",
+        description="Mostra as principais funcionalidades do bot, por categoria."
+    )
     async def ajuda(self, interaction: discord.Interaction):
-        await interaction.response.send_message(embed=_montar_embed_geral(), view=AjudaView(), ephemeral=True)
+        await interaction.response.send_message(
+            view=AjudaView(self.bot),
+            ephemeral=True,
+        )
 
 
 async def setup(bot: commands.Bot):

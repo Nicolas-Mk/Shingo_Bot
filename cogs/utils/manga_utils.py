@@ -5,9 +5,15 @@ Utilitários compartilhados pelos três módulos de mangá:
   - manga_raid.py    (raid mensal de mangá)
 
 Reaproveita de anime_utils tudo que não depende do tipo de mídia (banco, sessão HTTP, avisos
-no Discord, registro do MAL, formatação). Aqui ficam só as partes que mudam para mangá:
-query do AniList (type: MANGA, volumes no lugar de episódios), recompensa/prazo,
-checagem de prequel, embed base e a classe MangaUtils (que herda de AnimeUtils).
+no Discord, registro do MAL, formatação, card em Components V2, capa à direita). Aqui ficam só
+as partes que mudam para mangá: query do AniList (type: MANGA, volumes no lugar de episódios),
+recompensa/prazo, checagem de prequel, os dados do card (`_dados_card_manga`), o embed base
+(ainda usado pela raid) e a classe MangaUtils (que herda de AnimeUtils).
+
+O card em si é o mesmo do anime (`_container_quest` de anime_utils): o dict de dados do mangá
+já traz os rótulos "Volumes" / "Leitura estimada". A capa fica à direita do texto e vem do
+`capa_png` (preenchido com `await util.capa_quadrada(dados["capa"])`, método herdado do
+AnimeUtils); para enviar/editar a mensagem use `_anexos` de anime_utils.
 
 Modificadores de sorteio (gênero da semana / década sazonal): ver cogs/utils/modificadores.py.
 """
@@ -22,6 +28,8 @@ import discord
 from cogs.utils.anime_utils import (
     ANILIST_URL,
     AUMENTO_POR_RECUSA,
+    BANNER_PEDIDO,
+    BANNER_QUEST,
     COR_EMBED,
     DB_PATH,
     MULT_MAR_DE_LAMA,
@@ -30,10 +38,12 @@ from cogs.utils.anime_utils import (
     TABLE,
     AnimeUtils,
     _agora,
+    _container_quest,
     _fmt_minutos,
     _mult_mar_de_lama,
     _mult_nota,
     _ordem_ponderada,
+    _sem_emoji,
     _slot_extra,
     _status_do_snapshot,
 )
@@ -41,6 +51,11 @@ from cogs.utils.anime_utils import (
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 TIPO_MAL = "manga"                       # valor da coluna `tipo` em mal_snapshots para mangás
 STATUS_IGNORADOS_MANGA = {"plan_to_read"}  # fora da equação: pode ser recomendado
+
+# Banners do card de mangá. Por enquanto reaproveitam os de anime; para ter arte própria,
+# coloque os arquivos em assets/ e troque aqui (ex.: "quest_manga.png", "pedido_manga.png").
+BANNER_QUEST_MANGA = BANNER_QUEST
+BANNER_PEDIDO_MANGA = BANNER_PEDIDO
 
 # Quantas quests de mangá aceitas (em andamento) cada usuário pode ter ao mesmo tempo por
 # servidor. Contagem SEPARADA da de anime (tabela própria). A raid não conta aqui.
@@ -52,7 +67,7 @@ MAX_QUESTS_ATIVAS_MANGA = 2
 FLINGERS_POR_VOLUME = 150
 FLINGERS_ONE_SHOT = 150                   # one-shot não tem volume: valor fixo
 
-# Só para exibir no embed ("leitura estimada"); não entra na recompensa.
+# Só para exibir no card ("leitura estimada"); não entra na recompensa.
 MINUTOS_POR_VOLUME = 30
 MINUTOS_ONE_SHOT = 20
 
@@ -79,6 +94,7 @@ DURACOES_MANGA = {
 # Só mangás FINALIZADOS entram (não dá para dar Completed em algo ainda em publicação).
 # $status é enviado como "FINISHED" em todas as buscas.
 # startDate { year } serve para o modificador sazonal (década) no sorteio ponderado.
+# coverImage { extraLarge } alimenta a capa do card (o Pillow reduz a imagem).
 QUERY_MANGA = """
 query ($ids: [Int], $format: MediaFormat, $status: MediaStatus, $minVol: Int, $maxVol: Int, $minPop: Int, $maxPop: Int, $minScore: Int, $genre: String, $startMin: FuzzyDateInt, $startMax: FuzzyDateInt, $page: Int, $perPage: Int) {
   Page(page: $page, perPage: $perPage) {
@@ -111,7 +127,7 @@ query ($ids: [Int], $format: MediaFormat, $status: MediaStatus, $minVol: Int, $m
       startDate { year }
       tags { name rank }
       siteUrl
-      coverImage { large }
+      coverImage { large extraLarge }
       relations {
         edges {
           relationType
@@ -202,12 +218,105 @@ def _max_quests_manga(discord_id: int, guild_id: int) -> int:
     return MAX_QUESTS_ATIVAS_MANGA + _slot_extra(discord_id, guild_id)
 
 
+# ------------------------- CARD EM COMPONENTS V2 -----------------------
+# O card do mangá é o mesmo do anime (`_container_quest` de anime_utils): texto à esquerda,
+# capa à direita (Section + Thumbnail com o `capa_png`), linha, botões e rodapé, sem o banner
+# do AniList. O que muda é o dict de dados, que traz os rótulos "Volumes" e "Leitura estimada".
+# Os arquivos (banner + capa) são enviados com `_anexos` de anime_utils.
+
+def _dados_card_manga(manga: dict, volumes: int, recompensa: int, prazo: int,
+                      mult_nota: float = 1.0, recusas: int = 0,
+                      filtros: list[str] | None = None, custo: int = 0, mods=None) -> dict:
+    """Converte o mangá do AniList + oferta calculada no dict que alimenta o card.
+    A capa pronta para o Thumbnail ("capa_png") é preenchida pelo chamador, com
+    `await util.capa_quadrada(dados["capa"])`, porque envolve baixar a imagem."""
+    titulo = manga["title"]["english"] or manga["title"]["romaji"]
+    romaji = manga["title"]["romaji"]
+    nota = manga["averageScore"]
+    formato = manga["format"]
+
+    vols_txt = "1 (one-shot)" if formato == ONE_SHOT else f"{volumes}"
+    if manga.get("chapters"):
+        vols_txt += f" (~{manga['chapters']} caps)"
+
+    bonus = []
+    if mult_nota > 1:
+        bonus.append(f"Cata-lixo (nota {nota}): ×{mult_nota:.2f}")
+    if _mult_mar_de_lama(manga) > 1:
+        bonus.append(f"Mar de lama (título longo + isekai + fantasia): ×{MULT_MAR_DE_LAMA:.2f}")
+    if recusas:
+        bonus.append(f"{recusas} recusa(s) seguida(s): ×{AUMENTO_POR_RECUSA ** recusas:.2f}")
+
+    modificadores = []
+    if mods:
+        modificadores = [_sem_emoji(a) for a in (mods.avisos(manga) or [])]
+
+    return {
+        "titulo": titulo,
+        "romaji": romaji if romaji and romaji != titulo else None,
+        "link_mal": f"https://myanimelist.net/manga/{manga['idMal']}",
+        "link_anilist": manga.get("siteUrl"),
+        # URL da capa (extraLarge quando houver; o Pillow reduz)
+        "capa": ((manga.get("coverImage") or {}).get("extraLarge")
+                 or (manga.get("coverImage") or {}).get("large")),
+        "formato": FORMATOS.get(formato, formato),
+        "episodios": vols_txt,
+        "rotulo_episodios": "Volumes",
+        "tempo": _fmt_minutos(_minutos_leitura(formato, volumes)),
+        "rotulo_tempo": "Leitura estimada",
+        "nota": f"{nota}/100" if nota else "Sem nota",
+        "recompensa": recompensa,
+        "prazo": prazo,
+        "bonus": bonus,
+        "modificadores": modificadores,
+        "filtros": [_sem_emoji(f) for f in (filtros or [])],
+        "custo": custo,
+        "generos": ", ".join((manga.get("genres") or [])[:5]),
+    }
+
+
+def _dados_card_lite_manga(titulo: str, mal_id: int, formato: str, volumes: int,
+                           recompensa: int, prazo: int) -> dict:
+    """
+    Versão reduzida do dict do card, montada só com o que o banco guarda (usada para
+    reconstruir um pedido da guilda depois de reiniciar o bot: sem capa, nota, gêneros etc.).
+    """
+    return {
+        "titulo": titulo,
+        "link_mal": f"https://myanimelist.net/manga/{mal_id}",
+        "formato": FORMATOS.get(formato, formato),
+        "episodios": "1 (one-shot)" if formato == ONE_SHOT else f"{volumes}",
+        "rotulo_episodios": "Volumes",
+        "tempo": _fmt_minutos(_minutos_leitura(formato, volumes)),
+        "rotulo_tempo": "Leitura estimada",
+        "recompensa": recompensa,
+        "prazo": prazo,
+    }
+
+
+def _container_quest_manga(d: dict, **kwargs) -> discord.ui.Container:
+    """
+    Card do mangá (Container). É o mesmo card do anime (`_container_quest`, em anime_utils):
+    banner do bot > [título + informações | capa à direita] > linha > botões > rodapé.
+    Aceita os mesmos argumentos: banner, cor, rodape, acoes, extras.
+    """
+    return _container_quest(d, **kwargs)
+
+
+def _view_estatica_manga(d: dict, **kwargs) -> discord.ui.LayoutView:
+    """View só de exibição (sem botões) com o card: usada nos estados finais da mensagem."""
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(_container_quest_manga(d, **kwargs))
+    return view
+
+
 # ------------------------------ EMBED ----------------------------------
 def _embed_quest_manga(manga: dict, volumes: int, recompensa: int, prazo: int,
                        ultima: str | None, mult_nota: float = 1.0, recusas: int = 0,
                        filtros: list[str] | None = None, custo: int = 0,
                        rerolls: int = 0, total_rerolls: int = 0, mods=None) -> discord.Embed:
-    """Embed base da quest de mangá. Pedido da guilda e raid reaproveitam e trocam título/cor/rodapé.
+    """Embed base da quest de mangá (formato antigo). A raid ainda reaproveita e troca título/cor/rodapé.
+    A quest pessoal e o pedido da guilda agora usam o card Components V2 (`_dados_card_manga`).
     `mods` (opcional): modificadores do sorteio; mostra os que este mangá cumpre."""
     titulo = manga["title"]["english"] or manga["title"]["romaji"]
     romaji = manga["title"]["romaji"]
@@ -272,8 +381,9 @@ def _embed_quest_manga(manga: dict, volumes: int, recompensa: int, prazo: int,
 # ------------------------------ CLASSE ---------------------------------
 class MangaUtils(AnimeUtils):
     """
-    Herda de AnimeUtils (iniciar/fechar, dm, canal, avisar_canal, _sortear_com_piso) e troca
-    só o que é específico de mangá: query, checagem de prequel, validação e o sorteio.
+    Herda de AnimeUtils (iniciar/fechar, dm, canal, avisar_canal, capa_quadrada,
+    _sortear_com_piso) e troca só o que é específico de mangá: query, checagem de prequel,
+    validação e o sorteio.
     Uso igual ao AnimeUtils: self.util = MangaUtils(bot); iniciar() no cog_load, fechar() no unload.
     """
 

@@ -2,6 +2,9 @@
 Pedido da guilda: a cada 4~6h o bot publica no canal do MAL Tracker um anime que QUALQUER
 pessoa do servidor pode aceitar (primeiro a clicar leva). Aceitar cria uma quest com
 origem 'guilda' em anime_quests; a conferência/pagamento dela é feita pelo anime_quest.py.
+
+O card do pedido usa Discord Components V2 (discord.py 2.6+): banner no topo, informações
+em texto com a capa à direita e o botão de aceitar dentro do próprio card.
 """
 import asyncio
 import random
@@ -13,21 +16,26 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.utils.anime_utils import (
+    BANNER_PEDIDO,
     CHAVE_CANAL_MAL,
     DB_PATH,
     DURACOES,
     MAX_QUESTS_ATIVAS,
     AnimeUtils,
     _agora,
+    _anexos,
     _calcular_oferta,
     _canal_mal,
-    _embed_quest,
+    _container_quest,
+    _dados_card,
+    _dados_card_lite,
     _fmt_data,
     _ids_vistos,
     _mal_do_discord,
     _mal_registrado_no_servidor,
     _max_quests,
     _usuario_registrado,
+    _view_estatica,
 )
 from cogs.utils.modificadores import obter_modificadores
 
@@ -38,11 +46,21 @@ from cogs.utils.modificadores import obter_modificadores
 # O pedido NÃO conta no cooldown de 12h e não mexe no contador de recusas.
 # Os modificadores semanal/sazonal valem também aqui (sorteio ponderado).
 COR_PEDIDO = 0xE67E22
+COR_PEDIDO_ACEITO = 0x57F287
+COR_PEDIDO_EXPIRADO = 0x95A5A6
 PEDIDO_MIN_HORAS = 4
 PEDIDO_MAX_HORAS = 6
 PEDIDO_RETRY_MIN = 30          # se não achar anime/publicar, tenta de novo em tantos minutos
 INTERVALO_PEDIDOS_MIN = 5      # de quanto em quanto tempo o loop vê se algum servidor está na hora
 MULT_PEDIDO_GUILDA = 1.0       # multiplicador extra da recompensa (1.0 = igual às quests normais)
+
+# custom_id do botão (fixo, para a view persistente funcionar depois de reiniciar o bot)
+CUSTOM_ID_ACEITAR = "anime_pedido:aceitar"
+
+# Quantos pedidos recentes ficam com o card completo em memória (capa, nota, gêneros...) para
+# reconstruir a mensagem quando alguém aceita/expira. Se o bot reiniciar, o card é refeito só
+# com o que o banco guarda (ver _dados_card_lite), sem a capa.
+CACHE_PEDIDOS_MAX = 50
 
 # Chave de guild_config do módulo (o ConfigCog guarda "modulo_<nome>_ativo"; sem registro = ativo).
 CHAVE_MODULO_PEDIDO = "modulo_pedido_guilda_ativo"
@@ -175,6 +193,18 @@ def _pedido_aberto(message_id: int) -> int | None:
     return int(row[0]) if row else None
 
 
+def _pedido_lite(message_id: int) -> dict | None:
+    """Dados reduzidos do pedido (qualquer status) para reconstruir o card após reiniciar o bot."""
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT titulo, mal_id, formato, minutos, recompensa, prazo_dias "
+            "FROM anime_pedidos_guilda WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+    conn.close()
+    return _dados_card_lite(*row) if row else None
+
+
 def _aceitar_pedido_db(message_id: int, discord_id: int, guild_id: int,
                        mal_username: str) -> tuple[str, dict | None]:
     """
@@ -228,42 +258,48 @@ def _aceitar_pedido_db(message_id: int, discord_id: int, guild_id: int,
              recompensa, prazo, agora_iso, agora_iso, expira),
         )
         conn.commit()
-        return "ok", {"titulo": titulo, "recompensa": recompensa, "expira": expira}
+        return "ok", {
+            "titulo": titulo, "recompensa": recompensa, "expira": expira,
+            "mal_id": mal_id, "formato": formato, "minutos": minutos, "prazo": prazo,
+        }
     finally:
         conn.close()
 
 
-# ------------------------------ EMBEDS ---------------------------------
-def _embed_pedido(anime: dict, minutos: int, recompensa: int, prazo: int,
-                  mult_nota: float, mods=None) -> discord.Embed:
-    """Embed do pedido da guilda (mesmo layout da quest, com título/rodapé próprios)."""
-    titulo = anime["title"]["english"] or anime["title"]["romaji"]
-    embed = _embed_quest(anime, minutos, recompensa, prazo, None, mult_nota, 0, mods=mods)
-    embed.title = f"🏛️ Pedido da guilda: {titulo}"
-    embed.color = COR_PEDIDO
-    if MULT_PEDIDO_GUILDA != 1:
-        embed.add_field(name="🏛️ Bônus da guilda", value=f"×{MULT_PEDIDO_GUILDA:.2f}", inline=True)
-    embed.set_footer(
-        text="Qualquer pessoa do servidor pode aceitar • vale até o próximo pedido"
-    )
-    return embed
-
-
 # -------------------------------- VIEWS --------------------------------
-class PedidoGuildaView(discord.ui.View):
+class PedidoGuildaView(discord.ui.LayoutView):
     """
-    Botão do pedido da guilda. É PERSISTENTE (timeout=None + custom_id fixo, registrado em
-    cog_load com bot.add_view), então continua funcionando depois que o bot reinicia. O
-    pedido é identificado pelo id da mensagem em que o botão foi clicado.
+    Card do pedido da guilda (Components V2) com o botão de aceitar. É PERSISTENTE
+    (timeout=None + custom_id fixo), então continua funcionando depois que o bot reinicia:
+      - sem `dados`: só o botão, usado como "molde" registrado em cog_load com bot.add_view
+        (é ele que atende os cliques nas mensagens antigas após um reinício);
+      - com `dados`: o card completo, enviado em cada pedido novo.
+    O pedido é identificado pelo id da mensagem em que o botão foi clicado.
     """
 
-    def __init__(self, cog: "PedidoGuildaCog"):
+    def __init__(self, cog: "PedidoGuildaCog", dados: dict | None = None):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="Aceitar pedido", style=discord.ButtonStyle.success,
-                       emoji="🏛️", custom_id="anime_pedido:aceitar")
-    async def aceitar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        botao = discord.ui.Button(
+            label="Aceitar pedido", style=discord.ButtonStyle.success,
+            emoji="🏛️", custom_id=CUSTOM_ID_ACEITAR,
+        )
+        botao.callback = self._aceitar
+        acoes = discord.ui.ActionRow(botao)
+
+        if dados is None:
+            self.add_item(acoes)
+        else:
+            self.add_item(_container_quest(
+                dados,
+                banner=BANNER_PEDIDO,
+                cor=COR_PEDIDO,
+                rodape="Qualquer pessoa do servidor pode aceitar • vale até o próximo pedido",
+                acoes=acoes,
+            ))
+
+    async def _aceitar(self, interaction: discord.Interaction):
         await self.cog._clicou_pedido(interaction)
 
 
@@ -293,6 +329,8 @@ class PedidoGuildaCog(commands.Cog):
         self.bot = bot
         self.util = AnimeUtils(bot)
         self.view_pedido: PedidoGuildaView | None = None
+        # message_id -> dict do card completo, incluindo capa_png (ver CACHE_PEDIDOS_MAX)
+        self._cache_pedidos: dict[int, dict] = {}
 
     async def cog_load(self):
         await self.util.iniciar()
@@ -304,6 +342,11 @@ class PedidoGuildaCog(commands.Cog):
     async def cog_unload(self):
         self.pedidos_guilda.cancel()
         await self.util.fechar()
+
+    def _guardar_dados(self, message_id: int, dados: dict):
+        self._cache_pedidos[message_id] = dados
+        while len(self._cache_pedidos) > CACHE_PEDIDOS_MAX:
+            self._cache_pedidos.pop(next(iter(self._cache_pedidos)))
 
     # ---- Loop de publicação ----
     @tasks.loop(minutes=INTERVALO_PEDIDOS_MIN)
@@ -367,20 +410,27 @@ class PedidoGuildaCog(commands.Cog):
 
             minutos, recompensa, prazo, mult_nota = _calcular_oferta(anime, 0)
             recompensa = round(recompensa * MULT_PEDIDO_GUILDA)
-            embed = _embed_pedido(anime, minutos, recompensa, prazo, mult_nota, mods)
+            dados = _dados_card(anime, minutos, recompensa, prazo, mult_nota, 0, mods=mods)
+            if MULT_PEDIDO_GUILDA != 1:
+                dados["bonus"].append(f"Bônus da guilda: ×{MULT_PEDIDO_GUILDA:.2f}")
+            # capa pronta para o Thumbnail (quadrado transparente com a capa na proporção original)
+            dados["capa_png"] = await self.util.capa_quadrada(dados["capa"])
 
             try:
-                msg = await canal.send(embed=embed, view=self.view_pedido)
+                msg = await canal.send(
+                    view=PedidoGuildaView(self, dados), **_anexos(BANNER_PEDIDO, dados)
+                )
             except discord.HTTPException as e:
                 print(f"[AnimeQuest] Pedido da guilda: não consegui postar em {canal_id}: {e}")
                 return False
 
+            self._guardar_dados(msg.id, dados)
             anteriores = await asyncio.to_thread(
                 _registrar_pedido, guild_id, canal_id, msg.id, anime, minutos, recompensa, prazo
             )
             delay = _delay_normal()
             print(f"[AnimeQuest] Pedido da guilda publicado (guild {guild_id}): "
-                  f"{anime['idMal']} '{embed.title}', próximo em ~{delay}")
+                  f"{anime['idMal']} '{dados['titulo']}', próximo em ~{delay}")
 
             for canal_ant, msg_ant in anteriores:
                 await self._marcar_pedido_expirado(canal_ant, msg_ant)
@@ -393,17 +443,22 @@ class PedidoGuildaCog(commands.Cog):
         canal = await self.util.canal(canal_id)
         if canal is None:
             return
+        dados = self._cache_pedidos.pop(message_id, None)
+        if dados is None:
+            dados = await asyncio.to_thread(_pedido_lite, message_id)
+        if dados is None:
+            return
         try:
             msg = await canal.fetch_message(message_id)
-            kwargs = {"view": None}
-            if msg.embeds:
-                embed = msg.embeds[0].copy()
-                embed.color = 0x95A5A6
-                embed.set_footer(text="⌛ Pedido expirado (ninguém aceitou).")
-                kwargs["embed"] = embed
-            await msg.edit(**kwargs)
+            view = _view_estatica(
+                dados,
+                banner=BANNER_PEDIDO,
+                cor=COR_PEDIDO_EXPIRADO,
+                rodape="Pedido expirado (ninguém aceitou).",
+            )
+            await msg.edit(view=view, **_anexos(BANNER_PEDIDO, dados, edicao=True))
         except discord.HTTPException:
-            pass  # mensagem apagada ou sem permissão
+            pass  # mensagem apagada, sem permissão ou mensagem antiga (embed) que não aceita o formato novo
 
     # ---- Aceite ----
     async def _clicou_pedido(self, interaction: discord.Interaction):
@@ -468,11 +523,22 @@ class PedidoGuildaCog(commands.Cog):
 
         # aceitou: mostra no canal quem pegou e tira o botão
         try:
-            embed = message.embeds[0].copy() if message.embeds else discord.Embed()
-            embed.color = 0x57F287
-            embed.add_field(name="✅ Aceito por", value=interaction.user.mention, inline=False)
-            embed.set_footer(text=f"Pedido aceito • prazo até {_fmt_data(info['expira'])}")
-            await message.edit(embed=embed, view=None)
+            dados = self._cache_pedidos.pop(message.id, None) or _dados_card_lite(
+                info["titulo"], info["mal_id"], info["formato"], info["minutos"],
+                info["recompensa"], info["prazo"],
+            )
+            view = _view_estatica(
+                dados,
+                banner=BANNER_PEDIDO,
+                cor=COR_PEDIDO_ACEITO,
+                rodape=f"Pedido aceito • prazo até {_fmt_data(info['expira'])}",
+                extras=[f"**Aceito por:** {interaction.user.mention}"],
+            )
+            await message.edit(
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+                **_anexos(BANNER_PEDIDO, dados, edicao=True),
+            )
         except discord.HTTPException:
             pass
 

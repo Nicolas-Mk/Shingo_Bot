@@ -5,27 +5,50 @@ Utilitários compartilhados pelos três módulos de anime:
   - anime_raid.py    (raid mensal)
 
 Aqui ficam: constantes comuns, funções de banco usadas por mais de um módulo, formatação,
-o embed base da quest e a classe AnimeUtils (sessão HTTP, AniList, sorteio, avisos no Discord).
+o embed base da quest, o card em Components V2 (quest e pedido da guilda) e a classe
+AnimeUtils (sessão HTTP, AniList, sorteio, avisos no Discord).
 
 Modificadores de sorteio (gênero da semana / década sazonal): ver cogs/utils/modificadores.py.
 Aqui eles entram só como o parâmetro opcional `mods` (qualquer objeto com .peso(midia) e
 .avisos(midia)), que multiplica o peso do título no sorteio ponderado.
+
+Card em Components V2 (requer discord.py 2.6+): as funções `_dados_card`, `_container_quest`,
+`_view_estatica` e `_anexos` montam o visual novo. A capa do anime fica à direita do texto
+(Section + Thumbnail); como o Thumbnail sempre é quadrado, a capa é reduzida com o Pillow e
+centralizada num quadrado transparente (ver `_capa_quadrada` e `AnimeUtils.capa_quadrada`).
+O `_embed_quest` continua aqui, sem mudanças, porque a raid (e o mangá) ainda o reaproveitam.
 """
 import asyncio
 import json
 import random
+import re
 import sqlite3
 from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
 
 import aiohttp
 import discord
 from discord.ext import commands
+from PIL import Image
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 DB_PATH = "usuarios.db"       # mesmo banco do resto do bot
 TABLE = "mal_snapshots"       # tabela dos snapshots do MAL
 ANILIST_URL = "https://graphql.anilist.co"
 COR_EMBED = 0x2E51A2
+
+# Banners do topo dos cards (Components V2). A pasta é relativa ao diretório de execução do
+# bot, igual ao DB_PATH. Se o arquivo não existir, o card sai sem banner (e avisa no log).
+ASSETS_DIR = Path("assets")
+BANNER_QUEST = "quest_guilda.png"
+BANNER_PEDIDO = "pedido_guilda.png"
+
+# Capa do anime no card: vai como anexo (ARQ_CAPA) e aparece à direita do texto. CAPA_LADO é o
+# lado do quadrado transparente em px; a capa fica dentro dele, na proporção original
+# (ex.: 300 -> capa de ~210x300). Só controla a nitidez: o tamanho na tela é o Discord que define.
+ARQ_CAPA = "capa.png"
+CAPA_LADO = 300
 
 FLINGERS_POR_MINUTO = 6       # recompensa = minutos totais do anime * isso
 
@@ -113,6 +136,7 @@ REGISTRO_COL_DISCORD = None
 # $genre, $startMin, $startMax e $minScore só são enviados quando usados
 # (variável não enviada = filtro ignorado pelo AniList).
 # startDate { year } serve para o modificador sazonal (década) no sorteio ponderado.
+# coverImage { extraLarge } alimenta a capa do card (o Pillow reduz a imagem).
 QUERY = """
 query ($ids: [Int], $format: MediaFormat, $minEp: Int, $maxEp: Int, $minPop: Int, $maxPop: Int, $minScore: Int, $genre: String, $startMin: FuzzyDateInt, $startMax: FuzzyDateInt, $page: Int, $perPage: Int) {
   Page(page: $page, perPage: $perPage) {
@@ -144,7 +168,7 @@ query ($ids: [Int], $format: MediaFormat, $minEp: Int, $maxEp: Int, $minPop: Int
       startDate { year }
       tags { name rank }
       siteUrl
-      coverImage { large }
+      coverImage { large extraLarge }
       relations {
         edges {
           relationType
@@ -438,7 +462,8 @@ def _embed_quest(anime: dict, minutos: int, recompensa: int, prazo: int,
                  ultima: str | None, mult_nota: float = 1.0, recusas: int = 0,
                  filtros: list[str] | None = None, custo: int = 0,
                  rerolls: int = 0, total_rerolls: int = 0, mods=None) -> discord.Embed:
-    """Embed base da quest. O pedido da guilda e a raid reaproveitam e trocam título/cor/rodapé.
+    """Embed base da quest (formato antigo). A raid ainda reaproveita e troca título/cor/rodapé.
+    A quest pessoal e o pedido da guilda agora usam `_container_quest` (Components V2).
     `mods` (opcional): modificadores do sorteio; mostra os que este anime cumpre."""
     titulo = anime["title"]["english"] or anime["title"]["romaji"]
     romaji = anime["title"]["romaji"]
@@ -496,6 +521,246 @@ def _embed_quest(anime: dict, minutos: int, recompensa: int, prazo: int,
     return embed
 
 
+# ------------------- CARD EM COMPONENTS V2 (quest e pedido) -------------------
+# O card é um Container com, de cima para baixo: banner do bot (galeria de mídia), título e
+# informações em texto com a capa à direita (Section + Thumbnail), linha, botões (opcional)
+# e rodapé. Para poder reconstruir o card em qualquer estado
+# (oferecida, aceita, recusada, expirada) sem depender de embed, o conteúdo fica num dict
+# "dados" (ver _dados_card). A mensagem em V2 não aceita `content`/`embed`: tudo vai na view.
+# O dict pode ganhar "capa_png" (bytes do PNG pronto, ver AnimeUtils.capa_quadrada): é ele que
+# faz a capa aparecer, e precisa ser reenviado como anexo em toda edição (ver _anexos).
+
+_RE_EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+"
+)
+
+
+def _sem_emoji(texto: str) -> str:
+    """Tira emojis do texto (os avisos de modificadores, por exemplo, vêm com emoji)."""
+    return _RE_EMOJI.sub("", texto).strip()
+
+
+def _fmt_flingers(valor: int) -> str:
+    return f"{valor:,}".replace(",", ".")
+
+
+def _dados_card(anime: dict, minutos: int, recompensa: int, prazo: int,
+                mult_nota: float = 1.0, recusas: int = 0,
+                filtros: list[str] | None = None, custo: int = 0, mods=None) -> dict:
+    """Converte o anime do AniList + oferta calculada no dict que alimenta o card.
+    A capa pronta para o Thumbnail ("capa_png") é preenchida pelo chamador, com
+    `await util.capa_quadrada(dados["capa"])`, porque envolve baixar a imagem."""
+    titulo = anime["title"]["english"] or anime["title"]["romaji"]
+    romaji = anime["title"]["romaji"]
+    nota = anime["averageScore"]
+
+    bonus = []
+    if mult_nota > 1:
+        bonus.append(f"Cata-lixo (nota {nota}): ×{mult_nota:.2f}")
+    if _mult_mar_de_lama(anime) > 1:
+        bonus.append(f"Mar de lama (título longo + isekai + fantasia): ×{MULT_MAR_DE_LAMA:.2f}")
+    if recusas:
+        bonus.append(f"{recusas} recusa(s) seguida(s): ×{AUMENTO_POR_RECUSA ** recusas:.2f}")
+
+    modificadores = []
+    if mods:
+        modificadores = [_sem_emoji(a) for a in (mods.avisos(anime) or [])]
+
+    capa = anime.get("coverImage") or {}
+    return {
+        "titulo": titulo,
+        "romaji": romaji if romaji and romaji != titulo else None,
+        "link_mal": f"https://myanimelist.net/anime/{anime['idMal']}",
+        "link_anilist": anime.get("siteUrl"),
+        # URL da capa (extraLarge quando houver; o Pillow reduz)
+        "capa": capa.get("extraLarge") or capa.get("large"),
+        "formato": anime["format"],
+        "episodios": f"{anime['episodes']} × {anime['duration']}min",
+        "tempo": _fmt_minutos(minutos),
+        "nota": f"{nota}/100" if nota else "Sem nota",
+        "recompensa": recompensa,
+        "prazo": prazo,
+        "bonus": bonus,
+        "modificadores": modificadores,
+        "filtros": [_sem_emoji(f) for f in (filtros or [])],
+        "custo": custo,
+        "generos": ", ".join((anime.get("genres") or [])[:5]),
+    }
+
+
+def _dados_card_lite(titulo: str, mal_id: int, formato: str, minutos: int,
+                     recompensa: int, prazo: int) -> dict:
+    """
+    Versão reduzida do dict do card, montada só com o que o banco guarda (usada para
+    reconstruir um pedido da guilda depois de reiniciar o bot: sem capa, nota, gêneros etc.).
+    """
+    return {
+        "titulo": titulo,
+        "link_mal": f"https://myanimelist.net/anime/{mal_id}",
+        "formato": formato,
+        "tempo": _fmt_minutos(minutos),
+        "recompensa": recompensa,
+        "prazo": prazo,
+    }
+
+
+def _capa_quadrada(raw: bytes, lado: int = CAPA_LADO) -> bytes:
+    """
+    Reduz a capa mantendo a proporção e centraliza num quadrado transparente de `lado` px.
+    O Thumbnail do Discord sempre mostra a imagem quadrada; assim a parte visível da capa
+    fica na proporção original. Função bloqueante: chame via asyncio.to_thread.
+    Para encostar a capa na borda direita, use (lado - img.width, ...) no paste.
+    """
+    img = Image.open(BytesIO(raw)).convert("RGBA")
+    img.thumbnail((lado, lado), Image.LANCZOS)
+    tela = Image.new("RGBA", (lado, lado), (0, 0, 0, 0))
+    tela.paste(img, ((lado - img.width) // 2, (lado - img.height) // 2))
+    saida = BytesIO()
+    tela.save(saida, "PNG", optimize=True)
+    return saida.getvalue()
+
+
+def _banner_existe(nome: str) -> bool:
+    return (ASSETS_DIR / nome).is_file()
+
+
+def _anexo_banner(nome: str, edicao: bool = False) -> dict:
+    """
+    (Mantido para quem ainda usa só o banner, como a raid.) kwargs com o arquivo do banner
+    para `send`/`followup.send` (file=...) ou, com edicao=True, para `edit`/`edit_message`/
+    `edit_original_response` (attachments=[...]). Vazio se o arquivo não existir.
+    Os cards com capa usam `_anexos`.
+    """
+    if not _banner_existe(nome):
+        print(f"[AnimeQuest] Banner não encontrado: {ASSETS_DIR / nome}")
+        return {}
+    arquivo = discord.File(ASSETS_DIR / nome, filename=nome)
+    return {"attachments": [arquivo]} if edicao else {"file": arquivo}
+
+
+def _anexos(banner: str | None, d: dict, edicao: bool = False) -> dict:
+    """
+    kwargs com os arquivos do card (banner + capa) para `send`/`followup.send` (files=[...])
+    ou, com edicao=True, para `edit`/`edit_message`/`edit_original_response` (attachments=[...]).
+    Em edições os arquivos são reenviados para os `attachment://` do card continuarem valendo.
+    Os BytesIO são criados a cada chamada, porque o discord.File consome o buffer ao enviar.
+    Vazio se não houver nenhum arquivo (o card então sai sem banner e sem capa).
+    """
+    arquivos = []
+    if banner:
+        if _banner_existe(banner):
+            arquivos.append(discord.File(ASSETS_DIR / banner, filename=banner))
+        else:
+            print(f"[AnimeQuest] Banner não encontrado: {ASSETS_DIR / banner}")
+    if d.get("capa_png"):
+        arquivos.append(discord.File(BytesIO(d["capa_png"]), filename=ARQ_CAPA))
+    if not arquivos:
+        return {}
+    return {"attachments": arquivos} if edicao else {"files": arquivos}
+
+
+def _container_quest(d: dict, *, banner: str | None = None, cor: int = COR_EMBED,
+                     rodape: str | None = None, acoes: discord.ui.ActionRow | None = None,
+                     extras: list[str] | None = None) -> discord.ui.Container:
+    """
+    Monta o card (Container) a partir do dict `d` (ver _dados_card / _dados_card_lite), de
+    cima para baixo: banner do bot > [título + informações | capa à direita] > linha >
+    botões > rodapé.
+    A capa vai como Thumbnail de uma Section (lado direito do texto). Como o Thumbnail sempre
+    aparece quadrado, `d["capa_png"]` traz a capa já reduzida e centralizada num quadrado
+    transparente (ver _capa_quadrada), o que mantém a proporção original. Sem `capa_png`
+    (ex.: pedido reconstruído após reiniciar o bot), o texto sai sem imagem.
+    Campos ausentes no dict são simplesmente omitidos (capa e banner_anilist, por exemplo).
+    O dict pode trazer "rotulo_episodios" e "rotulo_tempo" para trocar os rótulos (o mangá usa
+    "Volumes" / "Leitura estimada"); sem eles valem "Episódios" / "Tempo total".
+      banner: nome do arquivo em ASSETS_DIR (precisa ser enviado junto: ver _anexos)
+      cor:    cor da barra lateral do card
+      rodape: texto pequeno no fim do card
+      acoes:  ActionRow com os botões (None = card sem botões)
+      extras: linhas de texto extras no fim das informações (ex.: "Aceito por")
+    """
+    card = discord.ui.Container(accent_colour=discord.Colour(cor))
+
+    if banner and _banner_existe(banner):
+        card.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{banner}")))
+
+    # título: "###" é um nível abaixo do "##" anterior (mais um nível seria **negrito** comum)
+    titulo = d["titulo"].replace("[", "(").replace("]", ")")
+    cabecalho = f"### [{titulo}]({d['link_mal']})" if d.get("link_mal") else f"### {titulo}"
+    if d.get("romaji"):
+        cabecalho += f"\n-# {d['romaji']}"
+
+    # informações principais (formato/episódios/tempo, nota/recompensa/prazo)
+    linha1 = [f"**Formato:** {d['formato']}"] if d.get("formato") else []
+    if d.get("episodios"):
+        linha1.append(f"**{d.get('rotulo_episodios', 'Episódios')}:** {d['episodios']}")
+    if d.get("tempo"):
+        linha1.append(f"**{d.get('rotulo_tempo', 'Tempo total')}:** {d['tempo']}")
+    linha2 = []
+    if d.get("nota"):
+        linha2.append(f"**Nota (AniList):** {d['nota']}")
+    if d.get("recompensa") is not None:
+        linha2.append(f"**Recompensa:** {_fmt_flingers(d['recompensa'])} flingers")
+    if d.get("prazo"):
+        linha2.append(f"**Prazo:** {d['prazo']} dias")
+    blocos = [l for l in ("  •  ".join(linha1), "  •  ".join(linha2)) if l]
+    info = ["\n".join(blocos)] if blocos else []
+
+    if d.get("bonus"):
+        info.append("**Bônus**\n" + "\n".join(d["bonus"]))
+    if d.get("modificadores"):
+        info.append("**Modificadores do sorteio**\n" + "\n".join(d["modificadores"]))
+    if d.get("filtros"):
+        info.append("**Filtros pagos**\n" + "\n".join(d["filtros"])
+                    + f"\nCusto: **{d.get('custo', 0)}** flingers")
+    if d.get("generos"):
+        info.append(f"**Gêneros:** {d['generos']}")
+    if d.get("link_mal"):
+        links = f"[MyAnimeList]({d['link_mal']})"
+        if d.get("link_anilist"):
+            links += f" • [AniList]({d['link_anilist']})"
+        info.append(f"**Links:** {links}")
+    if extras:
+        info.extend(extras)
+
+    # título + informações à esquerda, capa à direita
+    textos = [discord.ui.TextDisplay(cabecalho)]
+    if info:
+        textos.append(discord.ui.TextDisplay("\n\n".join(info)))
+    if d.get("capa_png"):
+        card.add_item(discord.ui.Section(
+            *textos, accessory=discord.ui.Thumbnail(f"attachment://{ARQ_CAPA}")
+        ))
+    else:
+        for t in textos:
+            card.add_item(t)
+
+    # fim do card: linha, botões e rodapé
+    card.add_item(discord.ui.Separator())
+    if acoes is not None:
+        card.add_item(acoes)
+    if rodape:
+        card.add_item(discord.ui.TextDisplay(f"-# {rodape}"))
+    return card
+
+
+def _view_estatica(d: dict, **kwargs) -> discord.ui.LayoutView:
+    """View só de exibição (sem botões) com o card: usada nos estados finais da mensagem."""
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(_container_quest(d, **kwargs))
+    return view
+
+
+def _rodape_quest(ultima: str | None, rerolls: int = 0, total_rerolls: int = 0) -> str:
+    """Rodapé da oferta de quest (o mesmo texto do embed antigo, sem emoji)."""
+    rodape = "Aceite e marque como Completed no MAL para receber."
+    if ultima:
+        rodape += f" • lista sincronizada em {ultima[:10]}"
+    if rerolls:
+        rodape += f" • rerolls: {rerolls}/{total_rerolls}"
+    return rodape
+
+
 # ------------------------------ CLASSE -------------------------------
 class AnimeUtils:
     """
@@ -550,6 +815,19 @@ class AnimeUtils:
             await canal.send(texto)
         except discord.HTTPException:
             pass  # sem permissão para falar no canal
+
+    async def capa_quadrada(self, url: str | None) -> bytes | None:
+        """Baixa a capa e devolve o PNG pronto para o Thumbnail (None se falhar)."""
+        if not url:
+            return None
+        try:
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                resp.raise_for_status()
+                raw = await resp.read()
+            return await asyncio.to_thread(_capa_quadrada, raw)
+        except Exception as e:
+            print(f"[AnimeQuest] Falha ao preparar a capa: {e!r}")
+            return None
 
     # ---- AniList ----
     async def consulta(self, variables: dict) -> dict:
