@@ -18,6 +18,7 @@ from cogs.mal_visual import (
     gerar_imagem_lote, gerar_imagem_cabecalho,
 )
 from cogs.mal_easter_eggs import EasterEggManager, EventoEasterEgg
+from cogs.utils.conclusao_utils import ROTULO_CARD_ABANDONO
 
 # ══════════════════════════════════════════════
 #  ⚙️  CONFIGURAÇÕES — edite aqui
@@ -26,13 +27,21 @@ from cogs.mal_easter_eggs import EasterEggManager, EventoEasterEgg
 MAL_CLIENT_ID: str = os.getenv("MAL_CLIENT_ID", "")
 
 # Itens buscados no loop horário (detecção de mudanças recentes)
-LIMITE_LOOP: int = 50
+LIMITE_LOOP: int = 30
 
 # Itens por página na sincronização completa inicial
 LIMITE_PAGINA: int = 100
 
+# Itens conferidos pelo comando /mal_corrigir (últimas atualizações do usuário,
+# usadas para achar itens que foram removidos da lista).
+LIMITE_CORRECAO: int = 100
+
 # Pausa entre páginas na sincronização completa (segundos)
-PAUSA_PAGINACAO: float = 300.0  # 5 minutos
+PAUSA_PAGINACAO: float = 180.0  # 5 minutos (MyAnimeList)
+
+# Pausa entre páginas na sincronização completa para usuários do AniList.
+# O limite do AniList (~90 req/min) é bem mais folgado que o do MAL.
+PAUSA_PAGINACAO_ANILIST: float = 30.0
 
 # Intervalo mínimo entre sincronizações de favoritos por usuário.
 # (Sem uso no momento: a fonte de favoritos — Jikan — foi descontinuada.
@@ -43,10 +52,67 @@ COOLDOWN_FAVORITOS = timedelta(days=7)
 # antes de continuar em uma nova mensagem.
 ITENS_POR_IMAGEM: int = 2
 
+# Cogs que pagam recompensas por conclusão de anime e são conferidos ANTES de montar os cards
+# (Fase 1.5 do monitorar_loop): (nome do cog, método que confere/paga e devolve as pagas).
+# Cada dict devolvido precisa ter: discord_id, guild_id, titulo, recompensa, origem,
+# mal_username e mal_id. Para uma nova fonte de recompensa, basta somar uma linha aqui e
+# garantir que o cog tenha `anunciar_pagas` (ver Fase 2.5).
+# O dict pode trazer "tipo" ("anime" por padrão, ou "manga"): ele entra na chave do cache de
+# recompensas, porque o mesmo mal_id existe em anime e em mangá.
+# Esses métodos devolvem também dicts com evento="abandonada" (o usuário dropou o item e a
+# quest/pedido/raid/roleta foi abandonada sozinha): não têm recompensa e servem só para o card
+# de "Dropou" mostrar o emoji da origem (ver _abandonos_ciclo).
+COGS_DE_RECOMPENSA: tuple[tuple[str, str], ...] = (
+    ("QuestCog",      "conferir_quests"),   # anime: quests pessoais, pedidos da guilda e roleta
+    ("RaidCog",       "conferir_raids"),    # anime: raid mensal
+    ("MangaQuestCog", "conferir_quests"),   # mangá: quests pessoais e pedidos da guilda
+    ("MangaRaidCog",  "conferir_raids"),    # mangá: raid mensal
+)
+
+# Quem anuncia (card próprio) as recompensas que ficaram sem card de "Completou":
+# (tipo, é_raid) -> nome do cog que pagou. Todos têm `anunciar_pagas`.
+COG_ANUNCIANTE: dict[tuple[str, bool], str] = {
+    ("anime", False): "QuestCog",
+    ("anime", True):  "RaidCog",
+    ("manga", False): "MangaQuestCog",
+    ("manga", True):  "MangaRaidCog",
+}
+
 # ══════════════════════════════════════════════
 
 MAL_API_BASE = "https://api.myanimelist.net/v2"
 BRASILIA     = timezone(timedelta(hours=-3))
+
+# ── AniList ───────────────────────────────────
+FONTE_MAL     = "mal"
+FONTE_ANILIST = "anilist"
+
+ANILIST_URL        = "https://graphql.anilist.co"
+ANILIST_POR_PAGINA = 50  # máximo permitido por página pela API do AniList
+
+ANILIST_QUERY = """
+query ($name: String, $type: MediaType, $page: Int, $perPage: Int) {
+  Page(page: $page, perPage: $perPage) {
+    pageInfo { hasNextPage }
+    mediaList(userName: $name, type: $type, sort: UPDATED_TIME_DESC) {
+      status
+      score(format: POINT_10)
+      progress
+      progressVolumes
+      updatedAt
+      media {
+        id
+        idMal
+        title { romaji english }
+        coverImage { large }
+        episodes
+        duration
+        chapters
+      }
+    }
+  }
+}
+"""
 
 TODOS_STATUS_ANIME = ["watching", "completed", "on_hold", "dropped", "plan_to_watch"]
 TODOS_STATUS_MANGA = ["reading",  "completed", "on_hold", "dropped", "plan_to_read"]
@@ -104,13 +170,62 @@ def carregar_todos_usuarios() -> list[str]:
     return [r[0] for r in rows]
 
 
-def salvar_usuario(guild_id: int, username: str):
+def salvar_usuario(
+    guild_id: int,
+    username: str,
+    fonte: str = FONTE_MAL,
+    discord_id: int | None = None,
+):
     with sqlite3.connect("usuarios.db") as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO mal_usuarios (guild_id, username) VALUES (?, ?)",
-            (guild_id, username)
+            "INSERT OR IGNORE INTO mal_usuarios (guild_id, username, fonte, discord) "
+            "VALUES (?, ?, ?, ?)",
+            (guild_id, username, fonte, discord_id)
         )
         conn.commit()
+
+def fonte_cadastrada(username: str) -> str | None:
+    """
+    Retorna a fonte ('mal' ou 'anilist') com que o username foi cadastrado em
+    qualquer guild (comparação case-insensitive), ou None se ainda não existe.
+    """
+    with sqlite3.connect("usuarios.db") as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT fonte FROM mal_usuarios WHERE LOWER(username) = LOWER(?) LIMIT 1",
+            (username,)
+        )
+        row = c.fetchone()
+    return row[0] if row else None
+
+
+def carregar_fonte(username: str) -> str:
+    """Fonte do usuário; assume 'mal' se ele não estiver cadastrado."""
+    return fonte_cadastrada(username) or FONTE_MAL
+
+
+NOMES_FONTE = {FONTE_MAL: "MyAnimeList", FONTE_ANILIST: "AniList"}
+
+
+def nome_fonte(fonte: str) -> str:
+    """Nome de exibição da fonte ('MyAnimeList' / 'AniList')."""
+    return NOMES_FONTE.get(fonte, "MyAnimeList")
+
+
+def url_perfil(username: str, fonte: str) -> str:
+    """Link do perfil público do usuário na plataforma correta."""
+    if fonte == FONTE_ANILIST:
+        return f"https://anilist.co/user/{username}"
+    return f"https://myanimelist.net/profile/{username}"
+
+
+def carregar_fontes(guild_id: int) -> dict[str, str]:
+    """Retorna { username: fonte } dos usuários da guild (uma consulta só)."""
+    with sqlite3.connect("usuarios.db") as conn:
+        c = conn.cursor()
+        c.execute("SELECT username, fonte FROM mal_usuarios WHERE guild_id = ?", (guild_id,))
+        rows = c.fetchall()
+    return {r[0]: r[1] for r in rows}
 
 
 def remover_usuario(guild_id: int, username: str):
@@ -310,6 +425,27 @@ def salvar_snapshots_em_lote(
                 updated_at = excluded.updated_at
             """,
             [(username, tipo, item_id, snap, upd) for item_id, snap, upd in itens]
+        )
+        conn.commit()
+
+
+def remover_itens(username: str, tipo: str, item_ids: list[str]):
+    """
+    Remove itens que o usuário apagou da própria lista: apaga a linha em
+    mal_snapshots E em mal_progresso_mensal (senão o progresso do item
+    removido continuaria contando no /mal_mensal). Se o usuário recolocar o
+    mesmo título depois, ele entra como item novo, do zero.
+    """
+    if not item_ids:
+        return
+    with sqlite3.connect("usuarios.db") as conn:
+        conn.executemany(
+            "DELETE FROM mal_snapshots WHERE username = ? AND tipo = ? AND item_id = ?",
+            [(username, tipo, item_id) for item_id in item_ids],
+        )
+        conn.executemany(
+            "DELETE FROM mal_progresso_mensal WHERE username = ? AND tipo = ? AND item_id = ?",
+            [(username, tipo, item_id) for item_id in item_ids],
         )
         conn.commit()
 
@@ -523,6 +659,64 @@ def _duracao_min_do_node(node: dict) -> int:
 
 
 # ──────────────────────────────────────────────
+#  Utilitários da API do AniList
+# ──────────────────────────────────────────────
+
+def _normalizar_anilist(entry: dict, tipo: str) -> dict:
+    """
+    Converte uma entrada de mediaList do AniList para o formato
+    { "node": {...}, "list_status": {...} } que a API do MAL devolve, para que
+    todo o restante do cog (_processar_itens, snapshots, progresso mensal,
+    cards, filtros) funcione sem saber de onde veio o dado.
+    """
+    anime = tipo == "anime"
+    st = entry.get("status")
+    status = {
+        "CURRENT":   "watching" if anime else "reading",
+        # No MAL, quem está reassistindo/relendo mantém status="completed" com
+        # is_rewatching/is_rereading=True. Espelhar isso evita que o fim de uma
+        # releitura seja lido como "completou agora" (o que dispararia o easter
+        # egg do Shingo e contaria como conclusão nova no progresso mensal).
+        "REPEATING": "completed",
+        "PLANNING":  "plan_to_watch" if anime else "plan_to_read",
+        "COMPLETED": "completed",
+        "DROPPED":   "dropped",
+        "PAUSED":    "on_hold",
+    }.get(st, "completed")
+
+    ts = entry.get("updatedAt") or 0
+    ls = {
+        "status":     status,
+        "score":      entry.get("score") or 0,
+        "updated_at": datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else "",
+    }
+
+    m = entry["media"]
+    t = m.get("title") or {}
+    node = {
+        # idMal quando existe (compartilha cache de capa e easter eggs com o MAL);
+        # senão prefixo "al-" para nunca colidir com IDs do MAL.
+        "id":    m.get("idMal") or f"al-{m['id']}",
+        "title": t.get("romaji") or t.get("english") or "?",
+        "main_picture": {"medium": (m.get("coverImage") or {}).get("large")},
+    }
+
+    if anime:
+        ls["num_episodes_watched"] = entry.get("progress") or 0
+        ls["is_rewatching"]        = st == "REPEATING"
+        node["num_episodes"]       = m.get("episodes") or 0
+        # AniList: minutos → MAL: segundos (_duracao_min_do_node converte de volta)
+        node["average_episode_duration"] = (m.get("duration") or 0) * 60
+    else:
+        ls["num_chapters_read"] = entry.get("progress") or 0
+        ls["num_volumes_read"]  = entry.get("progressVolumes") or 0
+        ls["is_rereading"]      = st == "REPEATING"
+        node["num_chapters"]    = m.get("chapters") or 0
+
+    return {"node": node, "list_status": ls}
+
+
+# ──────────────────────────────────────────────
 #  Cog principal
 # ──────────────────────────────────────────────
 
@@ -534,8 +728,10 @@ def _duracao_min_do_node(node: dict) -> int:
 class MalEntradaView(discord.ui.LayoutView):
     """Resposta visual V2 para o cadastro de um perfil do MyAnimeList."""
 
-    def __init__(self, username: str, titulo: str, descricao: str, sucesso: bool, sincronizando: bool = False):
+    def __init__(self, username: str, titulo: str, descricao: str, sucesso: bool, sincronizando: bool = False, fonte: str = FONTE_MAL, discord_id: int | None = None):
         super().__init__(timeout=180)
+        link_perfil = url_perfil(username, fonte)
+        nome_plataforma = nome_fonte(fonte)
         cor = 0x2E9D62 if sucesso else 0xD64545
         container = discord.ui.Container(
             discord.ui.TextDisplay(f"# {'✅' if sucesso else '⚠️'} {titulo}"),
@@ -543,8 +739,12 @@ class MalEntradaView(discord.ui.LayoutView):
             accent_color=cor,
         )
         container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(f"**Perfil:** [{username}](https://myanimelist.net/profile/{username})"))
+        container.add_item(discord.ui.TextDisplay(f"**Perfil ({nome_plataforma}):** [{username}]({link_perfil})"))
         if sucesso:
+            if discord_id:
+                container.add_item(discord.ui.TextDisplay(
+                    f"**Dono da conta:** <@{discord_id}>"
+                ))
             if sincronizando:
                 container.add_item(discord.ui.TextDisplay(
                     "🔄 **Sincronização inicial em andamento**\n"
@@ -561,9 +761,9 @@ class MalEntradaView(discord.ui.LayoutView):
             ))
             linha = discord.ui.ActionRow()
             linha.add_item(discord.ui.Button(
-                label="Abrir perfil no MyAnimeList",
+                label=f"Abrir perfil no {nome_plataforma}",
                 style=discord.ButtonStyle.link,
-                url=f"https://myanimelist.net/profile/{username}",
+                url=link_perfil,
                 emoji="🔗",
             ))
             container.add_item(linha)
@@ -746,10 +946,12 @@ class MalListaView(discord.ui.LayoutView):
         inicio = self.pagina * self.ITENS_POR_PAGINA
         fim = inicio + self.ITENS_POR_PAGINA
         usuarios_pagina = usuarios[inicio:fim]
+        fontes = carregar_fontes(self.guild_id)
 
         if usuarios_pagina:
             linhas = [
-                f"**{indice}.** [{username}](https://myanimelist.net/profile/{username})"
+                f"**{indice}.** [{username}]({url_perfil(username, fontes.get(username, FONTE_MAL))})"
+                f" · {nome_fonte(fontes.get(username, FONTE_MAL))}"
                 for indice, username in enumerate(usuarios_pagina, start=inicio + 1)
             ]
             descricao = "\n".join(linhas)
@@ -858,6 +1060,7 @@ class MalStatusView(discord.ui.LayoutView):
         total_anime = 0
         total_manga = 0
         linhas_usuarios = []
+        fontes = carregar_fontes(self.guild_id)
 
         for username in usuarios:
             snaps_anime = carregar_snapshots(username, "anime")
@@ -869,7 +1072,8 @@ class MalStatusView(discord.ui.LayoutView):
                 situacao = "⏳ sincronizando lista completa"
             else:
                 situacao = f"🎬 {len(snaps_anime)} animes · 📚 {len(snaps_manga)} mangás"
-            linhas_usuarios.append(f"• **{username}** — {situacao}")
+            plataforma = nome_fonte(fontes.get(username, FONTE_MAL))
+            linhas_usuarios.append(f"• **{username}** ({plataforma}) — {situacao}")
 
         proxima = self.cog.monitorar_loop.next_iteration
         proxima_str = f"<t:{int(proxima.timestamp())}:R>" if proxima else "Não agendado"
@@ -1136,11 +1340,13 @@ class MalFiltroToggleConfirmView(discord.ui.LayoutView):
 
 
 class MalTrackerCog(commands.Cog):
-    """Monitora listas de anime e mangá do MyAnimeList e envia relatórios horários."""
+    """Monitora listas de anime e mangá (MyAnimeList ou AniList) e envia relatórios horários."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._session: aiohttp.ClientSession | None = None
+        # Sessão separada para o AniList (a do MAL envia o header X-MAL-CLIENT-ID).
+        self._session_al: aiohttp.ClientSession | None = None
         # Conjunto de usernames com sincronização completa em andamento,
         # para evitar disparar múltiplas tarefas paralelas para o mesmo usuário.
         self._sync_em_andamento: set[str] = set()
@@ -1157,12 +1363,24 @@ class MalTrackerCog(commands.Cog):
         # 1 evento por usuário, mas fica como lista para suportar múltiplos
         # easter eggs (ou o mesmo disparando mais de uma vez) no mesmo ciclo.
         self._cache_eventos_easter_eggs: dict[str, list[EventoEasterEgg]] = {}
+        # Recompensas pagas no ciclo atual (ver monitorar_loop, "Fase 1.5"; fontes em
+        # COGS_DE_RECOMPENSA: quests pessoais/guilda/roleta e raids):
+        # { (username_minúsculo, tipo, item_id, guild_id): {..., "exibida": bool} }.
+        # A recompensa é juntada ao card de "Completou" do próprio item; "exibida"
+        # marca as que ganharam card, para anunciar à parte só as que sobrarem.
+        # (O nome `_quests_ciclo` foi mantido; ele agora também guarda as raids.)
+        self._quests_ciclo: dict[tuple[str, str, str, int], dict] = {}
+        # Abandonos automáticos do ciclo atual (item dropado com quest/pedido/raid/roleta ativa),
+        # mesma chave de _quests_ciclo: o card de "Dropou" mostra o emoji da origem.
+        self._abandonos_ciclo: dict[tuple[str, str, str, int], dict] = {}
         self.monitorar_loop.start()
 
     def cog_unload(self):
         self.monitorar_loop.cancel()
         if self._session and not self._session.closed:
             asyncio.create_task(self._session.close())
+        if self._session_al and not self._session_al.closed:
+            asyncio.create_task(self._session_al.close())
 
     # ──────────────────────────────────────────
     #  Sessão HTTP
@@ -1175,6 +1393,11 @@ class MalTrackerCog(commands.Cog):
             )
         return self._session
 
+    async def _get_session_anilist(self) -> aiohttp.ClientSession:
+        if self._session_al is None or self._session_al.closed:
+            self._session_al = aiohttp.ClientSession()
+        return self._session_al
+
     # ──────────────────────────────────────────
     #  Buscas na API — página única
     # ──────────────────────────────────────────
@@ -1185,8 +1408,18 @@ class MalTrackerCog(commands.Cog):
         tipo: str,          # "anime" ou "manga"
         limite: int = LIMITE_LOOP,
         offset: int = 0,
+        fonte: str | None = None,   # "mal" / "anilist"; None = consulta o banco
     ) -> list[dict] | None:
-        """Busca uma página da animelist ou mangalist. Retorna None em caso de erro."""
+        """
+        Busca uma página da animelist ou mangalist. Retorna None em caso de erro.
+        Para usuários do AniList, o resultado já vem convertido para o formato
+        da API do MAL, então o restante do cog não precisa saber a diferença.
+        """
+        if fonte is None:
+            fonte = carregar_fonte(username)
+        if fonte == FONTE_ANILIST:
+            return await self._buscar_lista_anilist(username, tipo, limite, offset)
+
         session = await self._get_session()
         endpoint = "animelist" if tipo == "anime" else "mangalist"
         url = f"{MAL_API_BASE}/users/{username}/{endpoint}"
@@ -1208,19 +1441,147 @@ class MalTrackerCog(commands.Cog):
             # mal_snapshots — confirmado via debug manual em 2026-09.
             "nsfw": "true",
         }
-        try:
-            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                if resp.status == 200:
-                    return (await resp.json()).get("data", [])
-                elif resp.status == 403:
-                    print(f"[MAL Tracker] ⚠️  Lista de '{username}' ({tipo}) é privada.")
-                else:
+        TENTATIVAS = 3
+        for tentativa in range(1, TENTATIVAS + 1):
+            try:
+                async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=45)) as resp:
+                    if resp.status == 200:
+                        return (await resp.json()).get("data", [])
+                    if resp.status == 403:
+                        print(f"[MAL Tracker] ⚠️  Lista de '{username}' ({tipo}) é privada.")
+                        return None
+                    if resp.status in (429, 500, 502, 503, 504):
+                        raise aiohttp.ClientError(f"HTTP {resp.status}")
                     print(f"[MAL Tracker] Erro {resp.status} ao buscar {tipo}list de '{username}'.")
-        except asyncio.TimeoutError:
-            print(f"[MAL Tracker] Timeout ao buscar {tipo}list de '{username}'.")
-        except Exception as e:
-            print(f"[MAL Tracker] Exceção ao buscar {tipo}list de '{username}': {e}")
+                    return None
+            except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+                print(f"[MAL Tracker] Tentativa {tentativa}/{TENTATIVAS} falhou para '{username}' ({tipo}): {e!r}")
+                if tentativa < TENTATIVAS:
+                    await asyncio.sleep(2 ** tentativa * 2)
+            except Exception as e:
+                print(f"[MAL Tracker] Exceção ao buscar {tipo}list de '{username}': {e!r}")
+                return None
+
+        print(f"[MAL Tracker] ❌ {tipo}list de '{username}': todas as {TENTATIVAS} tentativas falharam.")
         return None
+
+    async def _buscar_lista_anilist(
+        self, username: str, tipo: str, limite: int, offset: int
+    ) -> list[dict] | None:
+        """
+        Equivalente a _buscar_lista para o AniList (GraphQL), devolvendo itens
+        já normalizados para o formato { node, list_status } do MAL.
+
+        O AniList limita perPage a 50, mas o sync completo pede LIMITE_PAGINA
+        (100) por vez — então este método junta quantas páginas internas forem
+        necessárias para entregar até `limite` itens a partir de `offset`.
+        """
+        session = await self._get_session_anilist()
+
+        primeira = offset // ANILIST_POR_PAGINA + 1
+        n_paginas = -(-limite // ANILIST_POR_PAGINA)  # ceil
+        itens: list[dict] = []
+        try:
+            for pagina in range(primeira, primeira + n_paginas):
+                payload = {
+                    "query": ANILIST_QUERY,
+                    "variables": {
+                        "name":    username,
+                        "type":    tipo.upper(),
+                        "page":    pagina,
+                        "perPage": ANILIST_POR_PAGINA,
+                    },
+                }
+                async with session.post(
+                    ANILIST_URL, json=payload, timeout=aiohttp.ClientTimeout(total=30)
+                ) as resp:
+                    corpo = await resp.json(content_type=None)
+                    if resp.status != 200 or corpo.get("errors"):
+                        msg = ""
+                        if corpo.get("errors"):
+                            msg = corpo["errors"][0].get("message", "")
+                        print(f"[MAL Tracker] ⚠️  AniList erro {resp.status} ao buscar {tipo}list de '{username}': {msg}")
+                        return None
+
+                page = corpo["data"]["Page"]
+                itens.extend(_normalizar_anilist(e, tipo) for e in page["mediaList"])
+                if not page["pageInfo"]["hasNextPage"]:
+                    break
+        except asyncio.TimeoutError:
+            print(f"[MAL Tracker] Timeout no AniList ({tipo}list de '{username}').")
+            return None
+        except Exception as e:
+            print(f"[MAL Tracker] Exceção no AniList ({tipo}list de '{username}'): {e}")
+            return None
+
+        return itens[:limite]
+
+    async def _buscar_info_item(self, item_id: str, tipo: str) -> tuple[str, str | None]:
+        """
+        Título e URL da capa de um item pelo ID, para o card de itens removidos da
+        lista (que não vêm mais da API da lista do usuário). IDs numéricos vão pra
+        API do MAL; IDs "al-123" (sem idMal) vão pro AniList. Nunca levanta exceção:
+        em caso de falha devolve um título genérico e capa None.
+        """
+        generico = f"{'Anime' if tipo == 'anime' else 'Mangá'} #{item_id}"
+        try:
+            if item_id.startswith("al-"):
+                session = await self._get_session_anilist()
+                payload = {
+                    "query": (
+                        "query ($id: Int, $type: MediaType) { Media(id: $id, type: $type) "
+                        "{ title { romaji english } coverImage { large } } }"
+                    ),
+                    "variables": {"id": int(item_id[3:]), "type": tipo.upper()},
+                }
+                async with session.post(
+                    ANILIST_URL, json=payload, timeout=aiohttp.ClientTimeout(total=20)
+                ) as resp:
+                    corpo = await resp.json(content_type=None)
+                    media = (corpo.get("data") or {}).get("Media")
+                    if resp.status != 200 or not media:
+                        return generico, None
+                    t = media.get("title") or {}
+                    return (t.get("romaji") or t.get("english") or generico,
+                            (media.get("coverImage") or {}).get("large"))
+
+            session = await self._get_session()
+            url = f"{MAL_API_BASE}/{tipo}/{item_id}"
+            async with session.get(
+                url, params={"fields": "title,main_picture"},
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                if resp.status != 200:
+                    print(f"[MAL Tracker] ⚠️  Info de {tipo}/{item_id} indisponível (HTTP {resp.status}).")
+                    return generico, None
+                dados = await resp.json()
+                foto = dados.get("main_picture") or {}
+                return dados.get("title") or generico, foto.get("medium") or foto.get("large")
+        except Exception as e:
+            print(f"[MAL Tracker] ⚠️  Não consegui buscar info de {tipo}/{item_id}: {e!r}")
+            return generico, None
+
+    async def _montar_entradas_removidos(self, item_ids: list[str], tipo: str) -> list[dict]:
+        """Entradas de relatório ("Desfakelistou") para itens que saíram da lista do usuário."""
+        agora = datetime.now(timezone.utc).isoformat()
+        entradas: list[dict] = []
+        for item_id in item_ids:
+            titulo, capa_url = await self._buscar_info_item(item_id, tipo)
+            entradas.append({
+                "titulo":         titulo,
+                "item_id":        item_id,
+                "status":         "removido",
+                "score":          0,
+                "updated_at":     agora,
+                "tipo":           tipo,
+                "so_nota":        False,
+                "nota_anterior":  None,
+                "capa_url":       capa_url,
+                "total_unidades": 0,
+                "removido":       True,
+            })
+            await asyncio.sleep(0.3)   # cortesia pro rate limit da API do MAL
+        return entradas
 
     # ──────────────────────────────────────────
     #  Sincronização completa (paginada, com rate limiting)
@@ -1229,15 +1590,19 @@ class MalTrackerCog(commands.Cog):
     async def _sincronizar_lista_completa(self, username: str, tipo: str):
         """
         Percorre todas as páginas da lista do usuário e persiste snapshots.
-        Pausa PAUSA_PAGINACAO segundos entre cada página para respeitar o rate limit do MAL.
+        Pausa entre cada página para respeitar o rate limit da fonte
+        (PAUSA_PAGINACAO no MAL, PAUSA_PAGINACAO_ANILIST no AniList).
         Não gera relatório — serve apenas para popular o banco.
         """
-        print(f"[MAL Tracker] 🔄 Iniciando sync completo de '{username}' ({tipo})...")
+        fonte = carregar_fonte(username)
+        pausa = PAUSA_PAGINACAO_ANILIST if fonte == FONTE_ANILIST else PAUSA_PAGINACAO
+
+        print(f"[MAL Tracker] 🔄 Iniciando sync completo de '{username}' ({tipo}, {fonte})...")
         offset = 0
         total  = 0
 
         while True:
-            pagina = await self._buscar_lista(username, tipo, limite=LIMITE_PAGINA, offset=offset)
+            pagina = await self._buscar_lista(username, tipo, limite=LIMITE_PAGINA, offset=offset, fonte=fonte)
 
             if pagina is None:
                 print(f"[MAL Tracker] ⚠️  Sync de '{username}' ({tipo}) interrompido na página offset={offset}.")
@@ -1275,8 +1640,8 @@ class MalTrackerCog(commands.Cog):
                 break  # Última página
 
             # Pausa antes da próxima página para não estourar o rate limit
-            print(f"[MAL Tracker]    Aguardando {PAUSA_PAGINACAO:.0f}s antes da próxima página...")
-            await asyncio.sleep(PAUSA_PAGINACAO)
+            print(f"[MAL Tracker]    Aguardando {pausa:.0f}s antes da próxima página...")
+            await asyncio.sleep(pausa)
 
         print(f"[MAL Tracker] ✅ Sync completo de '{username}' ({tipo}): {total} itens.")
 
@@ -1307,6 +1672,24 @@ class MalTrackerCog(commands.Cog):
     # Avatares: não há mais download automático (a fonte era o Jikan).
     # O avatar vem apenas do cache em mal_avatares, preenchido via
     # /mal_avatar; sem ele, o card usa o placeholder cinza.
+    
+    async def _avatar_padrao_do_discord(self, username: str, membro: discord.abc.User) -> bool:
+        """
+        Define o avatar do card a partir da foto do Discord, só se o usuário ainda
+        não tiver avatar salvo (nunca sobrescreve um definido via /mal_avatar).
+        Retorna True se salvou. Falhas são só logadas: o cadastro não depende disso.
+        """
+        if carregar_avatar(username) is not None:
+            return False
+        try:
+            # replace(format="png") também converte avatares animados (gif) em imagem estática
+            img_bytes = await membro.display_avatar.replace(format="png", size=256).read()
+            icon = recortar_e_comprimir_avatar(img_bytes, username)
+            salvar_avatar(username, icon)
+            return True
+        except Exception as e:
+            print(f"[MAL Tracker] ⚠️  Não consegui usar o avatar do Discord para '{username}': {e}")
+            return False
 
     async def _baixar_bytes(self, session: aiohttp.ClientSession, url: str) -> bytes | None:
         try:
@@ -1321,14 +1704,21 @@ class MalTrackerCog(commands.Cog):
 
     async def _obter_capa_bytes(self, item_id: str, tipo: str, url: str | None) -> bytes | None:
         """Retorna os bytes JPEG já comprimidos da capa (anime/mangá), usando cache local."""
-        if not url:
-            return None
-
+        # O cache vem primeiro: itens removidos da lista não têm mais URL de capa,
+        # mas a capa pode já estar guardada de quando o item apareceu num card.
         cache = carregar_capa(item_id, tipo)
         if cache:
             return cache
 
-        session = await self._get_session()
+        if not url:
+            return None
+
+        # Capas hospedadas no AniList usam a sessão sem headers: o
+        # X-MAL-CLIENT-ID não deve ser enviado a um servidor de terceiros.
+        if "anilist.co" in url:
+            session = await self._get_session_anilist()
+        else:
+            session = await self._get_session()
         img_bytes = await self._baixar_bytes(session, url)
         if not img_bytes:
             return None
@@ -1597,6 +1987,71 @@ class MalTrackerCog(commands.Cog):
 
         return novas, upserts, upserts_progresso, eventos_easter_egg
 
+    def _detectar_removidos(
+        self,
+        itens: list[dict],
+        snapshots_db: dict[str, tuple[str, str]],   # { item_id: (snap_json, updated_at) }
+        username: str,
+        tipo: str,
+        limite: int = LIMITE_LOOP,                   # tamanho da página que gerou `itens`
+    ) -> list[str]:
+        """
+        Descobre quais snapshots foram removidos da lista do usuário, usando
+        só a página recente já buscada (a API vem ordenada por updated_at
+        decrescente):
+
+          - Página incompleta (len(itens) < limite): a lista INTEIRA foi
+            devolvida, então todo snapshot ausente foi removido.
+          - Página cheia: seja `corte` o updated_at do item mais antigo da
+            página. Um snapshot ausente cujo updated_at seja ESTRITAMENTE
+            maior que `corte` só pode ter sido removido (se tivesse sido
+            alterado, teria updated_at novo e apareceria na página). Os de
+            updated_at <= corte ficam fora da janela: não dá pra afirmar
+            nada, então são mantidos.
+
+        Quem chama deve só usar isto quando a busca deu certo (não None).
+        """
+        def _dt(ts: str):
+            try:
+                return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except Exception:
+                return None
+
+        # Resposta vazia com snapshots no banco é suspeita (lista zerada de
+        # propósito é raríssimo; resposta vazia por falha da API é mais
+        # provável) — não apaga nada às cegas.
+        if not itens and snapshots_db:
+            print(
+                f"[MAL Tracker] [{username}] ⚠️  {tipo}list veio vazia, mas há "
+                f"{len(snapshots_db)} snapshots — remoção NÃO aplicada (resposta suspeita)."
+            )
+            return []
+
+        ids_api = {str(i["node"]["id"]) for i in itens}
+        pagina_cheia = len(itens) >= limite
+
+        corte = None
+        if pagina_cheia:
+            datas = [_dt(i["list_status"].get("updated_at", "") or "") for i in itens]
+            datas = [d for d in datas if d]
+            if not datas:
+                return []          # sem updated_at, não há como provar nada
+            corte = min(datas)
+
+        removidos: list[str] = []
+        for item_id, (_snap, upd) in snapshots_db.items():
+            if item_id in ids_api:
+                continue
+            if pagina_cheia:
+                dt = _dt(upd or "")
+                if dt is None or dt <= corte:
+                    continue       # fora da janela: não dá pra afirmar
+            removidos.append(item_id)
+
+        if removidos:
+            print(f"[MAL Tracker] [{username}] 🗑️  {len(removidos)} {tipo}(s) removido(s) da lista: {removidos}")
+        return removidos
+
     def _montar_entrada(
         self,
         titulo: str,
@@ -1655,8 +2110,10 @@ class MalTrackerCog(commands.Cog):
         progresso_anime = carregar_progresso_mensal(username, "anime")
         progresso_manga = carregar_progresso_mensal(username, "manga")
 
-        itens_anime = await self._buscar_lista(username, "anime", limite=LIMITE_LOOP)
-        itens_manga = await self._buscar_lista(username, "manga", limite=LIMITE_LOOP)
+        # Resolve a fonte uma única vez por usuário (evita 2 consultas ao banco).
+        fonte = carregar_fonte(username)
+        itens_anime = await self._buscar_lista(username, "anime", limite=LIMITE_LOOP, fonte=fonte)
+        itens_manga = await self._buscar_lista(username, "manga", limite=LIMITE_LOOP, fonte=fonte)
 
         if itens_anime is None:
             print(f"[MAL Tracker] [{username}] ⚠️  Falha ao buscar animelist neste ciclo — nenhuma atualização de anime será detectada agora (ver erro acima).")
@@ -1673,6 +2130,18 @@ class MalTrackerCog(commands.Cog):
         novas_manga, upserts_manga, upserts_progresso_manga, eventos_manga = self._processar_itens(
             itens_manga or [], snaps_manga, progresso_manga, "manga", todos_status, username=username
         )
+
+        # Itens que o usuário apagou da lista (só quando a busca deu certo —
+        # None = falha de API, nunca pode virar "tudo foi removido").
+        # Cada item removido vira um card "Desfakelistou" no relatório.
+        if itens_anime is not None:
+            removidos_anime = self._detectar_removidos(itens_anime, snaps_anime, username, "anime")
+            novas_anime.extend(await self._montar_entradas_removidos(removidos_anime, "anime"))
+            remover_itens(username, "anime", removidos_anime)
+        if itens_manga is not None:
+            removidos_manga = self._detectar_removidos(itens_manga, snaps_manga, username, "manga")
+            novas_manga.extend(await self._montar_entradas_removidos(removidos_manga, "manga"))
+            remover_itens(username, "manga", removidos_manga)
 
         # Persiste snapshots e progresso mensal DEPOIS de processar — todas as
         # guilds já leram o estado anterior correto neste ponto (chamadas
@@ -1700,13 +2169,14 @@ class MalTrackerCog(commands.Cog):
     ) -> dict[str, list[dict]]:
         """
         Aplica os filtros de status da guild sobre as mudanças brutas de um usuário.
-        Trocas de nota (so_nota=True) sempre passam, independente do filtro.
+        Trocas de nota (so_nota=True) e itens removidos da lista ("Desfakelistou")
+        sempre passam, independente do filtro.
         """
         def filtrar(itens: list[dict], tipo: str) -> list[dict]:
             permitidos = set(filtros.get(tipo, []))
             passou = [
                 item for item in itens
-                if item.get("so_nota") or item.get("status") in permitidos
+                if item.get("so_nota") or item.get("removido") or item.get("status") in permitidos
             ]
             descartados = [item for item in itens if item not in passou]
             for item in descartados:
@@ -1722,6 +2192,45 @@ class MalTrackerCog(commands.Cog):
         if not anime_filtrado and not manga_filtrado:
             return {}
         return {"anime": anime_filtrado, "manga": manga_filtrado}
+
+    def _anexar_recompensas(
+        self,
+        mudancas: dict[str, list[dict]],
+        usuario: str,
+        guild_id: int,
+    ) -> dict[str, list[dict]]:
+        """
+        Marca, nos itens de anime e mangá que concluíram uma quest/roleta/pedido da guilda/raid neste
+        ciclo, a recompensa (`recompensa`) e a origem (`origem_quest`), para o card de
+        "Completou" mostrar "+X flingers" ao lado da nota e o emoji da origem.
+
+        Trabalha em cópias: o cache de mudanças é compartilhado entre guilds, e a
+        recompensa só vale para a guild em que a quest foi aceita. Também marca a quest como
+        `exibida`, para ela não ser anunciada de novo à parte no fim do ciclo.
+        """
+        if not self._quests_ciclo and not self._abandonos_ciclo:
+            return mudancas
+
+        novos: dict[str, list[dict]] = {}
+        for tipo in ("anime", "manga"):
+            lista = []
+            for item in mudancas.get(tipo, []):
+                chave = (usuario.lower(), tipo, str(item["item_id"]), guild_id)
+                quest = self._quests_ciclo.get(chave)
+                if quest and item.get("status") == "completed":
+                    quest["exibida"] = True
+                    item = {**item, "recompensa": quest["recompensa"],
+                            "origem_quest": quest.get("origem")}
+                else:
+                    # dropou um item que tinha quest/pedido/raid/roleta: ela foi abandonada
+                    # sozinha e o card de "Dropou" mostra o emoji da origem (sem recompensa)
+                    abandono = self._abandonos_ciclo.get(chave)
+                    if abandono and item.get("status") == "dropped":
+                        item = {**item, "abandonado": True,
+                                "origem_quest": abandono.get("origem")}
+                lista.append(item)
+            novos[tipo] = lista
+        return {**mudancas, **novos}
 
     async def _coletar_mudancas(self, guild_id: int) -> dict[str, dict[str, list[dict]]]:
         """
@@ -1746,7 +2255,7 @@ class MalTrackerCog(commands.Cog):
                 total_filtrado = len(filtrado.get("anime", [])) + len(filtrado.get("manga", []))
                 if total_filtrado < total_bruto:
                     print(f"[MAL Tracker] [{usuario}@guild:{guild_id}] {total_bruto - total_filtrado} de {total_bruto} mudança(s) descartada(s) pelos filtros da guild.")
-                resultado[usuario] = filtrado
+                resultado[usuario] = self._anexar_recompensas(filtrado, usuario, guild_id)
             elif total_bruto:
                 print(f"[MAL Tracker] [{usuario}@guild:{guild_id}] todas as {total_bruto} mudança(s) foram descartadas pelos filtros da guild — nada será reportado.")
 
@@ -1757,9 +2266,12 @@ class MalTrackerCog(commands.Cog):
     # ──────────────────────────────────────────
 
     def _formatar_meta(self, item: dict) -> str:
-        """Monta o texto de detalhes (episódio/capítulo, nota, hora) de um item."""
+        """Monta o texto de detalhes (episódio/capítulo, nota, recompensa) de um item."""
         detalhes: list[str] = []
         total = item.get("total_unidades") or 0
+
+        if item.get("removido"):
+            return "Removido da lista"
 
         if item.get("so_nota"):
             nota_ant = item.get("nota_anterior")
@@ -1781,6 +2293,14 @@ class MalTrackerCog(commands.Cog):
             if item["score"] > 0:
                 detalhes.append(f"Nota: {item['score']}/10")
 
+        # Quest/roleta/pedido da guilda/raid concluído com este item: recompensa ao lado da nota
+        if item.get("recompensa"):
+            detalhes.append(f"+{item['recompensa']} flingers")
+
+        # Dropou um item com quest/pedido/raid/roleta ativa: avisa que ela foi abandonada
+        if item.get("abandonado"):
+            detalhes.append(ROTULO_CARD_ABANDONO.get(item.get("origem_quest") or "pessoal", "Quest abandonada"))
+
         return " · ".join(detalhes)
 
     def _formatar_timestamp(self, item: dict) -> str:
@@ -1794,7 +2314,9 @@ class MalTrackerCog(commands.Cog):
 
     async def _montar_item_visual(self, item: dict) -> dict:
         """Converte uma entrada de mudança em dados prontos para o card (com capa já baixada)."""
-        if item.get("so_nota"):
+        if item.get("removido"):
+            icone, label = "removed", "Desfakelistou"
+        elif item.get("so_nota"):
             icone, label = "note", "Atualizou nota"
         elif item["tipo"] == "anime":
             icone, label = STATUS_ANIME.get(item["status"], ("note", item["status"]))
@@ -1803,6 +2325,19 @@ class MalTrackerCog(commands.Cog):
 
         capa_bytes = await self._obter_capa_bytes(item["item_id"], item["tipo"], item.get("capa_url"))
 
+        # Emoji da origem da recompensa (wheel = roleta, quest = pessoal/guilda, raid = raid),
+        # vindo do QuestCog (que delega ao util de conclusão), desenhado na borda direita da linha,
+        # alinhado com a linha de nota. Aparece quando o card traz recompensa (item concluído) ou
+        # abandono automático (item dropado). Sem nenhum dos dois, não há selo.
+        selo = None
+        if item.get("recompensa") or item.get("abandonado"):
+            quest_cog = self.bot.get_cog("QuestCog")
+            if quest_cog is not None:
+                try:
+                    selo = await quest_cog.selo_da_origem(item.get("origem_quest"))
+                except Exception as e:
+                    print(f"[MAL Tracker] ⚠️  Não consegui obter o selo da quest: {e}")
+
         return {
             "icone":     icone,
             "label":     label,
@@ -1810,6 +2345,7 @@ class MalTrackerCog(commands.Cog):
             "meta":      self._formatar_meta(item),
             "timestamp": self._formatar_timestamp(item),
             "capa":      capa_bytes,
+            "selo":      selo,
         }
 
     async def _gerar_arquivos_usuario(self, usuario: str, dados: dict[str, list[dict]]) -> list[tuple[discord.File, tuple[int, int, int]]]:
@@ -1843,15 +2379,16 @@ class MalTrackerCog(commands.Cog):
 
             tem_manga = any(i["tipo"] == "manga" for i in lote)
             tem_anime = any(i["tipo"] == "anime" for i in lote)
+            plataforma = nome_fonte(carregar_fonte(usuario))
             if tem_anime and tem_manga:
                 cor = COR_ANIME
-                subtitulo = "MyAnimeList · Anime & Mangá"
+                subtitulo = f"{plataforma} · Anime & Mangá"
             elif tem_manga:
                 cor = COR_MANGA
-                subtitulo = "MyAnimeList · Mangá"
+                subtitulo = f"{plataforma} · Mangá"
             else:
                 cor = COR_ANIME
-                subtitulo = "MyAnimeList · Anime"
+                subtitulo = f"{plataforma} · Anime"
 
             if len(lotes) > 1:
                 subtitulo += f" ({indice}/{len(lotes)})"
@@ -1935,6 +2472,40 @@ class MalTrackerCog(commands.Cog):
 
             await asyncio.sleep(0.3)  # pausa de cortesia pro rate limit da API do MAL
 
+        # ── Fase 1.5: recompensas — paga ANTES de montar os cards ────────────
+        # Com os snapshots já atualizados, cada cog de COGS_DE_RECOMPENSA (quests e raids, anime e mangá)
+        # confere e paga as conclusões (DM incluída). A recompensa é juntada ao card de
+        # "Completou" do próprio item (ver _anexar_recompensas), em vez de uma imagem separada.
+        # Falha aqui nunca derruba o relatório: no pior caso, as recompensas são pagas e
+        # anunciadas pelo próprio cog (evento no fim do ciclo / rede de segurança).
+        self._quests_ciclo = {}
+        self._abandonos_ciclo = {}
+        recompensas_colididas: list[dict] = []   # mesmo usuário+anime+guild em duas origens no ciclo
+        pagas_ciclo: list[dict] = []
+        for nome_cog, metodo in COGS_DE_RECOMPENSA:
+            cog_recompensa = self.bot.get_cog(nome_cog)
+            if cog_recompensa is None:
+                continue
+            try:
+                pagas_ciclo.extend(await getattr(cog_recompensa, metodo)())
+            except Exception as e:
+                print(f"[MAL Tracker] ❌ Erro ao conferir {nome_cog} antes do relatório: {e}")
+                traceback.print_exc()
+
+        for q in pagas_ciclo:
+            chave = (str(q["mal_username"]).lower(), q.get("tipo") or "anime",
+                     str(q["mal_id"]), q["guild_id"])
+            if q.get("evento") == "abandonada":
+                # item dropado: a quest/pedido/raid/roleta já foi abandonada pelo cog e a DM foi
+                # enviada; aqui só guardamos para o card de "Dropou" mostrar o emoji da origem
+                self._abandonos_ciclo.setdefault(chave, q)
+                continue
+            registro = {**q, "exibida": False}
+            if chave in self._quests_ciclo:
+                recompensas_colididas.append(registro)   # sem card junto: vira card próprio na Fase 2.5
+            else:
+                self._quests_ciclo[chave] = registro
+
         # ── Fase 2: relatório — cada guild filtra e envia ────────────────────
         async def processar_guild(guild):
             try:
@@ -1969,9 +2540,30 @@ class MalTrackerCog(commands.Cog):
 
         await asyncio.gather(*[processar_guild(guild) for guild in self.bot.guilds])
 
+        # ── Fase 2.5: recompensas que ficaram sem card ───────────────────────
+        # Recompensa paga cujo item não entrou em nenhum relatório (status filtrado pela guild,
+        # canal sem configuração, colisão de origens etc.): anuncia à parte, com o card próprio
+        # de conclusão. Cada origem é anunciada pelo cog que a pagou (raid → RaidCog; o resto
+        # → QuestCog).
+        sobras = [q for q in self._quests_ciclo.values() if not q["exibida"]] + recompensas_colididas
+        if sobras:
+            por_cog: dict[str, list[dict]] = {}
+            for q in sobras:
+                chave_cog = (q.get("tipo") or "anime", q.get("origem") == "raid")
+                por_cog.setdefault(COG_ANUNCIANTE[chave_cog], []).append(q)
+            for nome_cog, grupo in por_cog.items():
+                cog_anuncio = self.bot.get_cog(nome_cog)
+                if cog_anuncio is None:
+                    continue
+                try:
+                    await cog_anuncio.anunciar_pagas(grupo)
+                except Exception as e:
+                    print(f"[MAL Tracker] ❌ Erro ao anunciar recompensas sem card ({nome_cog}): {e}")
+                    traceback.print_exc()
+
         # Fim do ciclo: snapshots atualizados e relatório já postado. Avisa os outros cogs
-        # (o AnimeAleatorioCog confere as quests agora, para a recompensa sair junto com o
-        # card de atualização em vez de esperar o relógio próprio dele).
+        # (QuestCog, RaidCog, MangaQuestCog e MangaRaidCog conferem agora, para a recompensa
+        # sair junto com o card de atualização em vez de esperar o relógio próprio deles).
         self.bot.dispatch("mal_ciclo_concluido")
 
     @monitorar_loop.error
@@ -2007,19 +2599,49 @@ class MalTrackerCog(commands.Cog):
     #  Comandos — cadastro
     # ──────────────────────────────────────────
 
-    @app_commands.command(name="mal_entrar", description="Adiciona seu usuário do MAL ao monitoramento.")
-    @app_commands.describe(username="Seu nome de usuário no MyAnimeList")
-    async def mal_entrar(self, interaction: discord.Interaction, username: str):
+    @app_commands.command(name="mal_entrar", description="Adiciona seu usuário do MAL ou do AniList ao monitoramento.")
+    @app_commands.describe(
+        username="Nome de usuário no MAL/AniList",
+        fonte="Onde sua lista está hospedada (padrão: MyAnimeList)",
+        usuario="Dono da conta no Discord (padrão: você)",
+    )
+    @app_commands.choices(fonte=[
+        app_commands.Choice(name="MyAnimeList", value=FONTE_MAL),
+        app_commands.Choice(name="AniList",     value=FONTE_ANILIST),
+    ])
+    async def mal_entrar(
+        self,
+        interaction: discord.Interaction,
+        username: str,
+        fonte: str = FONTE_MAL,
+        usuario: discord.Member | None = None,
+    ):
         await interaction.response.defer(ephemeral=True)
         guild_id = interaction.guild_id
         username = username.strip()
 
         if not username:
             await interaction.followup.send(
-                view=MalEntradaView("(vazio)", "Nome de usuário inválido", "Informe seu nome de usuário do MyAnimeList.", False),
+                view=MalEntradaView("(vazio)", "Nome de usuário inválido", "Informe seu nome de usuário.", False),
                 ephemeral=True,
             )
             return
+
+        # Se ninguém foi mencionado, a conta é de quem executou o comando.
+        dono = usuario or interaction.user
+        if dono.bot:
+            await interaction.followup.send(
+                view=MalEntradaView(
+                    username,
+                    "Usuário inválido",
+                    "Não é possível vincular uma conta a um bot.",
+                    False,
+                    fonte=fonte,
+                ),
+                ephemeral=True,
+            )
+            return
+        discord_id = dono.id
 
         usuarios = carregar_usuarios(guild_id)
         username_existente = next((u for u in usuarios if u.lower() == username.lower()), None)
@@ -2030,26 +2652,47 @@ class MalTrackerCog(commands.Cog):
                     "Perfil já cadastrado",
                     "Este perfil já está na lista de monitoramento desta comunidade. Nenhuma alteração foi feita.",
                     False,
+                    fonte=carregar_fonte(username_existente),
+                ),
+                ephemeral=True,
+            )
+            return
+
+        # Snapshots e avatares são chaveados só por username: o mesmo nome em
+        # fontes diferentes (MAL x AniList) misturaria os dados. Bloqueia.
+        fonte_existente = fonte_cadastrada(username)
+        if fonte_existente and fonte_existente != fonte:
+            await interaction.followup.send(
+                view=MalEntradaView(
+                    username,
+                    "Nome de usuário já em uso por outra fonte",
+                    f"Já existe um perfil chamado **{username}** monitorado via **{nome_fonte(fonte_existente)}**. "
+                    "Para evitar mistura de dados, o mesmo nome não pode ser usado em fontes diferentes.",
+                    False,
+                    fonte=fonte_existente,
                 ),
                 ephemeral=True,
             )
             return
 
         # Valida que a lista existe e é pública antes de gravar o cadastro.
-        teste = await self._buscar_lista(username, "anime", limite=1)
+        teste = await self._buscar_lista(username, "anime", limite=1, fonte=fonte)
         if teste is None:
+            nome_plataforma = nome_fonte(fonte)
             await interaction.followup.send(
                 view=MalEntradaView(
                     username,
                     "Não foi possível validar o perfil",
-                    "Não consegui acessar a lista. Confira a grafia do usuário e se a lista do MyAnimeList está pública.",
+                    f"Não consegui acessar a lista. Confira a grafia do usuário e se a lista do {nome_plataforma} está pública.",
                     False,
+                    fonte=fonte,
                 ),
                 ephemeral=True,
             )
             return
 
-        salvar_usuario(guild_id, username)
+        salvar_usuario(guild_id, username, fonte, discord_id)
+        await self._avatar_padrao_do_discord(username, dono)
 
         # Se for a primeira vez deste username em qualquer guild, dispara sync completo.
         sincronizando = not usuario_tem_snapshots(username)
@@ -2059,10 +2702,16 @@ class MalTrackerCog(commands.Cog):
         descricao = "O cadastro foi salvo com sucesso."
 
         await interaction.followup.send(
-            view=MalEntradaView(username, titulo, descricao, True, sincronizando),
+            view=MalEntradaView(
+                username, titulo, descricao, True, sincronizando,
+                fonte=fonte, discord_id=discord_id,
+            ),
             ephemeral=True,
         )
-        print(f"[MAL Tracker] '{username}' adicionado por {interaction.user} na guild {guild_id}.")
+        print(
+            f"[MAL Tracker] '{username}' ({fonte}) adicionado por {interaction.user} "
+            f"na guild {guild_id} (discord_id={discord_id})."
+        )
 
     async def mal_sair_autocomplete(
         self,
@@ -2138,7 +2787,7 @@ class MalTrackerCog(commands.Cog):
         description="Define manualmente o avatar de um usuário monitorado, enviando uma imagem."
     )
     @app_commands.describe(
-        username="Nome de usuário do MAL (precisa já estar na lista de monitorados)",
+        username="Nome de usuário monitorado (MAL ou AniList; precisa já estar na lista)",
         imagem="Imagem para usar como avatar (png, jpg, webp...)"
     )
     async def mal_avatar(
@@ -2210,10 +2859,11 @@ class MalTrackerCog(commands.Cog):
             "A nova imagem já está salva e será utilizada nos próximos cards e relatórios."
         ))
         row = discord.ui.ActionRow()
+        fonte_real = carregar_fonte(username_real)
         row.add_item(discord.ui.Button(
-            label="Abrir perfil no MyAnimeList",
+            label=f"Abrir perfil no {nome_fonte(fonte_real)}",
             style=discord.ButtonStyle.link,
-            url=f"https://myanimelist.net/profile/{username_real}",
+            url=url_perfil(username_real, fonte_real),
             emoji="🔗",
         ))
         container.add_item(row)
@@ -2312,6 +2962,127 @@ class MalTrackerCog(commands.Cog):
     async def mal_status(self, interaction: discord.Interaction):
         view = MalStatusView(self, interaction.guild_id, interaction.user.id)
         await interaction.response.send_message(view=view, ephemeral=True)
+
+    @app_commands.command(
+        name="mal_corrigir",
+        description="[Admin] Remove do banco itens que o usuário apagou da lista (confere as últimas 100 atualizações)."
+    )
+    @app_commands.describe(username="Perfil monitorado nesta guild a ser corrigido")
+    @app_commands.autocomplete(username=mal_sair_autocomplete)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def mal_corrigir(self, interaction: discord.Interaction, username: str):
+        guild_id = interaction.guild_id
+        if guild_id is None:
+            await interaction.response.send_message(
+                "Este comando só pode ser usado dentro de um servidor.",
+                ephemeral=True,
+            )
+            return
+
+        usuarios = carregar_usuarios(guild_id)
+        username_real = next((u for u in usuarios if u.lower() == username.lower()), None)
+        if username_real is None:
+            await interaction.response.send_message(
+                f"⚠️ `{username}` não está na lista de monitorados desta guild. "
+                f"Confira o nome com `/mal_lista`.",
+                ephemeral=True,
+            )
+            return
+
+        if username_real in self._sync_em_andamento:
+            await interaction.response.send_message(
+                f"⏳ **{username_real}** ainda está na sincronização inicial. "
+                "Tente de novo quando ela terminar.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        fonte = carregar_fonte(username_real)
+        removidos_por_tipo: dict[str, list[str]] = {}
+        falhas: list[str] = []
+
+        for tipo in ("anime", "manga"):
+            itens = await self._buscar_lista(
+                username_real, tipo, limite=LIMITE_CORRECAO, fonte=fonte
+            )
+            if itens is None:
+                falhas.append(tipo)
+                continue
+
+            snapshots = carregar_snapshots(username_real, tipo)
+            removidos = self._detectar_removidos(
+                itens, snapshots, username_real, tipo, limite=LIMITE_CORRECAO
+            )
+            remover_itens(username_real, tipo, removidos)
+            removidos_por_tipo[tipo] = removidos
+
+        total = sum(len(v) for v in removidos_por_tipo.values())
+
+        partes: list[str] = []
+        for tipo, rotulo, caminho in (
+            ("anime", "🎬 Anime", "anime"),
+            ("manga", "📚 Mangá", "manga"),
+        ):
+            if tipo not in removidos_por_tipo:
+                continue
+            ids = removidos_por_tipo[tipo]
+            if not ids:
+                continue
+            if fonte == FONTE_MAL:
+                links = ", ".join(
+                    f"[{i}](https://myanimelist.net/{caminho}/{i})" for i in ids[:20]
+                )
+            else:
+                links = ", ".join(f"`{i}`" for i in ids[:20])
+            if len(ids) > 20:
+                links += f" e mais {len(ids) - 20}"
+            partes.append(f"**{rotulo}:** {links}")
+
+        if total:
+            titulo = "# ✅ Banco corrigido"
+            corpo = (
+                f"Foram removidos **{total} item(ns)** de **{username_real}** "
+                f"que não existem mais na lista do {nome_fonte(fonte)}.\n\n"
+                + "\n".join(partes)
+                + "\n\nO progresso mensal desses itens também foi apagado."
+            )
+            cor = 0x2E9D62
+        else:
+            titulo = "# ✅ Nada para corrigir"
+            corpo = (
+                f"Conferi as últimas **{LIMITE_CORRECAO}** atualizações de **{username_real}** "
+                "e não encontrei itens removidos."
+            )
+            cor = 0x2E51A2
+
+        if falhas:
+            corpo += (
+                "\n\n⚠️ Não consegui consultar: "
+                + ", ".join("anime" if f == "anime" else "mangá" for f in falhas)
+                + " (lista privada ou API indisponível). Nada foi alterado nessa parte."
+            )
+            if not total:
+                cor = 0xD69E36
+
+        view = discord.ui.LayoutView(timeout=60)
+        container = discord.ui.Container(
+            discord.ui.TextDisplay(titulo),
+            discord.ui.TextDisplay(corpo),
+            accent_color=cor,
+        )
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(
+            f"-# Só itens atualizados recentemente (dentro das últimas {LIMITE_CORRECAO} atualizações) "
+            "podem ser provados como removidos."
+        ))
+        view.add_item(container)
+        await interaction.followup.send(view=view, ephemeral=True)
+        print(
+            f"[MAL Tracker] /mal_corrigir '{username_real}' por {interaction.user} "
+            f"na guild {guild_id}: {total} item(ns) removido(s), falhas={falhas}."
+        )
 
 
 async def setup(bot: commands.Bot):

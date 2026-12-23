@@ -29,6 +29,8 @@ from cogs.manga_pedido import MangaPedidoCog
 from cogs.manga_raid import MangaRaidCog
 from cogs.mal_estudios_cog import MalEstudiosCog
 from cogs.modificadores import ModificadoresCog
+from cogs.mural import MuralCog
+from cogs.anime_roleta import RoletaCog
 
 load_dotenv()
 TOKEN = os.getenv('DISCORD_TOKEN')
@@ -68,6 +70,8 @@ class CustomBot(commands.Bot):
         await self.add_cog(MangaRaidCog(self))
         await self.add_cog(MalEstudiosCog(self))
         await self.add_cog(ModificadoresCog(self))
+        await self.add_cog(MuralCog(self))
+        await self.add_cog(RoletaCog(self))
         synced = await self.tree.sync()
         print(f"✅ {len(synced)} comandos sincronizados.")
 

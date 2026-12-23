@@ -444,9 +444,12 @@ class MangaUtils(AnimeUtils):
         return False
 
     def _escolher(self, media: list[dict], vistos: set[int], descartes: dict,
-                  contagem: dict[int, int] | None = None, mods=None):
+                  contagem: dict[int, int] | None = None, mods=None,
+                  somente_unicos: bool = False):
         """Primeiro mangá válido da lista (ordem aleatória ponderada por plan_to_read e pelos
         modificadores `mods`) ou None.
+        `somente_unicos` existe só para casar com a assinatura que o AnimeUtils._sortear_com_piso
+        usa; a prioridade de títulos únicos vale apenas para anime, então aqui é ignorado.
         (A chave 'sem_duracao' do dict de descartes, herdada do anime, conta 'sem volumes'.)"""
         for manga in _ordem_ponderada(media, contagem or {}, mods):
             if manga.get("idMal") is None:

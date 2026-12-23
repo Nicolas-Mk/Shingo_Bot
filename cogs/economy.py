@@ -6,8 +6,9 @@ from discord import app_commands
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from collections import defaultdict
 from utils.image_generator import criar_imagem_texto
+from utils.ui_v2 import criar_aviso, formatar_nome, separador
+from utils.ranking_view import RankingView
 from database.db_manager import UserManager
 from cogs.config_cog import get_config, modulo_ativo
 
@@ -34,7 +35,7 @@ GERADOR_CHANCE_ESPECIAL = 0.2
 #   recompensa  -> flingers ganhos ao acertar
 #   caracteres  -> "custom_acentuado" usa GERADOR_ACENTOS/ESPECIAIS, ou string com os caracteres permitidos
 GERADOR_NIVEIS = [
-    {"nivel": "fácil",      "chance": 0.50, "tamanho": 5,  "recompensa": 25,   "caracteres": GERADOR_CARACTERES_BASE},
+    {"nivel": "fácil",      "chance": 0.50, "tamanho": 5,  "recompensa": 25,  "caracteres": GERADOR_CARACTERES_BASE},
     {"nivel": "médio",      "chance": 0.30, "tamanho": 12, "recompensa": 50,  "caracteres": GERADOR_CARACTERES_BASE},
     {"nivel": "difícil",    "chance": 0.15, "tamanho": 25, "recompensa": 75,  "caracteres": GERADOR_CARACTERES_BASE},
     {"nivel": "impossível", "chance": 0.05, "tamanho": 25, "recompensa": 150, "caracteres": "custom_acentuado"},
@@ -62,7 +63,7 @@ ROUBO_VALOR_MINIMO        = 50     # mínimo roubado num sucesso
 ROUBO_PERCENTUAL_MAXIMO   = 0.10   # máximo = 10% da carteira da vítima
 ROUBO_PENALIDADE_FALHA    = 100    # flingers perdidos ao falhar (pode ficar negativo)
 ROUBO_PERCENTUAL_PRISAO   = 0.10   # % de carteira + banco perdido ao ser preso
-ROUBO_COOLDOWN_SEGUNDOS   = 3600    # cooldown entre tentativas do mesmo usuário
+ROUBO_COOLDOWN_SEGUNDOS   = 3600   # cooldown entre tentativas do mesmo usuário
 
 # Chance (0.0–1.0) da mensagem de /sacar aparecer para todo mundo no chat
 SACAR_CHANCE_PUBLICO = 0.20
@@ -78,6 +79,9 @@ def transacao():
     Garante que leitura + escrita de saldos aconteçam de forma atômica,
     evitando que dois comandos simultâneos (ex.: dois roubos na mesma vítima)
     gastem o mesmo dinheiro. Faz COMMIT ao sair, ROLLBACK se der exceção.
+
+    É BLOQUEANTE (pode esperar até 10s pelo lock do banco): em comandos que
+    respondem ao Discord, rode via asyncio.to_thread e dê defer antes.
     """
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.isolation_level = None  # controle manual da transação
@@ -95,6 +99,12 @@ def transacao():
         conn.close()
 
 
+def _ativar_wal():
+    """Liga o modo WAL no banco (persistente): leituras deixam de esperar escritas."""
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+
+
 def _ler_quantidade(texto: str):
     """Aceita um número inteiro positivo ou 'tudo'. Retorna int, 'tudo' ou None."""
     texto = texto.strip().lower()
@@ -105,6 +115,81 @@ def _ler_quantidade(texto: str):
     except ValueError:
         return None
     return valor if valor > 0 else None
+
+
+def _erro(titulo: str, texto: str) -> discord.ui.LayoutView:
+    return criar_aviso(titulo, texto, discord.Colour.red())
+
+
+def _sem_permissao() -> discord.ui.LayoutView:
+    return _erro("Sem permissão", "Este comando é exclusivo para administradores.")
+
+
+def _executar_roubo(ladrao_id: int, vitima_id: int, vitima_mention: str,
+                    guild_id: int) -> tuple[str | None, str | None, dict]:
+    """
+    Roda a transação do roubo (BLOQUEANTE: chame via asyncio.to_thread).
+    Retorna (erro, resultado, detalhes):
+      - erro: mensagem se a tentativa não aconteceu (nada foi alterado), senão None;
+      - resultado: "sucesso" | "falha" | "preso";
+      - detalhes: dados para montar a mensagem (valor, novo_saldo ou multa).
+    """
+    with transacao() as conn:
+        l = conn.execute(
+            "SELECT flingers, banco FROM usuarios WHERE id = ? AND guild_id = ?",
+            (ladrao_id, guild_id)
+        ).fetchone()
+        v = conn.execute(
+            "SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?",
+            (vitima_id, guild_id)
+        ).fetchone()
+
+        if not l:
+            return "Você não está registrado neste servidor.", None, {}
+        if not v:
+            return f"{vitima_mention} não está registrado neste servidor.", None, {}
+        if v[0] <= 0:
+            return f"{vitima_mention} não tem nada na carteira para roubar.", None, {}
+
+        carteira_ladrao, banco_ladrao = l
+        carteira_vitima = v[0]
+
+        sorteio = random.randint(1, 100)
+
+        if sorteio <= ROUBO_CHANCE_SUCESSO:
+            # Sucesso: entre 50 e 10% da carteira (mínimo de teto = 50).
+            # Se a carteira tiver menos de 50, rouba tudo que tiver.
+            limite = max(ROUBO_VALOR_MINIMO, int(carteira_vitima * ROUBO_PERCENTUAL_MAXIMO))
+            valor  = min(carteira_vitima, random.randint(ROUBO_VALOR_MINIMO, limite))
+
+            conn.execute(
+                "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ?",
+                (valor, vitima_id, guild_id)
+            )
+            conn.execute(
+                "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
+                (valor, ladrao_id, guild_id)
+            )
+            return None, "sucesso", {"valor": valor}
+
+        if sorteio <= ROUBO_CHANCE_SUCESSO + ROUBO_CHANCE_FALHA:
+            # Falha: perde 100, pode ficar negativo (devendo)
+            conn.execute(
+                "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ?",
+                (ROUBO_PENALIDADE_FALHA, ladrao_id, guild_id)
+            )
+            return None, "falha", {"novo_saldo": carteira_ladrao - ROUBO_PENALIDADE_FALHA}
+
+        # Preso: perde 10% de tudo (carteira positiva + banco)
+        multa_carteira = int(max(carteira_ladrao, 0) * ROUBO_PERCENTUAL_PRISAO)
+        multa_banco    = int(banco_ladrao * ROUBO_PERCENTUAL_PRISAO)
+
+        conn.execute(
+            "UPDATE usuarios SET flingers = flingers - ?, banco = banco - ? "
+            "WHERE id = ? AND guild_id = ?",
+            (multa_carteira, multa_banco, ladrao_id, guild_id)
+        )
+        return None, "preso", {"multa": multa_carteira + multa_banco}
 
 
 # Estado do gerador por guild — evita compartilhamento entre servidores
@@ -118,6 +203,49 @@ def _estado_padrao() -> dict:
         "cooldown_ate": None,
     }
 
+
+# ══════════════════════════════════════════════════════════════════
+#  VIEW PAGINADA DO /topflingers
+# ══════════════════════════════════════════════════════════════════
+
+class TopFlingersView(RankingView):
+    TITULO = "Ranking de flingers"
+    COR = discord.Colour.gold()
+
+    def total_usuarios(self) -> int:
+        with sqlite3.connect(DB_PATH) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM usuarios WHERE guild_id = ?", (self.guild_id,)
+            ).fetchone()[0]
+
+    def vazio(self) -> bool:
+        with sqlite3.connect(DB_PATH) as conn:
+            maior = conn.execute(
+                "SELECT MAX(flingers + banco) FROM usuarios WHERE guild_id = ?", (self.guild_id,)
+            ).fetchone()[0]
+        return maior is None or maior <= 0
+
+    def buscar_pagina(self):
+        with sqlite3.connect(DB_PATH) as conn:
+            return conn.execute(
+                """
+                SELECT nome, discriminator, flingers, banco, (flingers + banco) AS total
+                FROM usuarios
+                WHERE guild_id = ?
+                ORDER BY total DESC
+                LIMIT ? OFFSET ?
+                """,
+                (self.guild_id, self.POR_PAGINA, self.pagina * self.POR_PAGINA),
+            ).fetchall()
+
+    def formatar_linha(self, posicao, row) -> str:
+        nome, discriminator, carteira, banco, total = row
+        return (
+            f"**{posicao}.** {formatar_nome(nome, discriminator)} · **{total}** flingers "
+            f"· Carteira {carteira} · Banco {banco}"
+        )
+
+
 class EconomyCog(commands.Cog):
     def __init__(self, bot):
         self.bot            = bot
@@ -126,6 +254,13 @@ class EconomyCog(commands.Cog):
         self.ultimo_roubo = {}  # (user_id, guild_id) -> datetime
         self._loop_task: asyncio.Task | None = None
         self.verificar_expiracao_loop.start()
+
+    async def cog_load(self):
+        # WAL: reduz a disputa de lock entre este cog e o MAL Tracker no mesmo banco
+        try:
+            await asyncio.to_thread(_ativar_wal)
+        except sqlite3.Error as e:
+            print(f"[Economy] Não consegui ativar o modo WAL: {e}")
 
     def cog_unload(self):
         if self._loop_task and not self._loop_task.done():
@@ -276,29 +411,17 @@ class EconomyCog(commands.Cog):
 
     @app_commands.command(name="topflingers", description="Veja os usuários com mais flingers (carteira + banco)")
     async def top_flingers(self, interaction: discord.Interaction):
-        with sqlite3.connect(DB_PATH) as conn:
-            c = conn.cursor()
-            c.execute("""
-            SELECT nome, discriminator, flingers, banco, (flingers + banco) AS total
-            FROM usuarios
-            WHERE guild_id = ?
-            ORDER BY total DESC
-            LIMIT 10
-            """, (interaction.guild_id,))
-            top = c.fetchall()
+        view = TopFlingersView(interaction.user.id, interaction.guild_id)
 
-        if not top or top[0][4] <= 0:
-            await interaction.response.send_message("⚠️ Ninguém possui flingers ainda!", ephemeral=True)
+        if view.vazio():
+            await interaction.response.send_message(
+                view=criar_aviso("Ranking vazio", "Ninguém possui flingers ainda.", discord.Colour.orange()),
+                ephemeral=True,
+            )
             return
 
-        embed = discord.Embed(title="💰 Top 10 Usuários com mais Flingers", color=discord.Color.gold())
-        for i, (nome, discriminator, carteira, banco, total) in enumerate(top, start=1):
-            embed.add_field(
-                name=f"#{i} - {nome}#{discriminator}",
-                value=f"💵 {total} flingers (👛 {carteira} • 🏦 {banco})",
-                inline=False
-            )
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(view=view)
+        view.message = await interaction.original_response()
 
     @app_commands.command(name="saldo", description="Veja o que você tem na carteira e no banco")
     async def saldo(self, interaction: discord.Interaction):
@@ -309,15 +432,26 @@ class EconomyCog(commands.Cog):
             ).fetchone()
 
         if not row:
-            await interaction.response.send_message("❌ Você não está registrado neste servidor.", ephemeral=True)
+            await interaction.response.send_message(
+                view=_erro("Não registrado", "Você não está registrado neste servidor."),
+                ephemeral=True,
+            )
             return
 
         carteira, banco = row
-        embed = discord.Embed(title="💼 Seu saldo", color=discord.Color.blurple())
-        embed.add_field(name="👛 Carteira (roubável)", value=f"{carteira} flingers", inline=True)
-        embed.add_field(name="🏦 Banco (protegido)",   value=f"{banco} flingers",    inline=True)
-        embed.add_field(name="Total",                  value=f"{carteira + banco} flingers", inline=True)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+        container = discord.ui.Container(accent_colour=discord.Colour.blurple())
+        container.add_item(discord.ui.TextDisplay("## Seu saldo"))
+        container.add_item(separador())
+        container.add_item(discord.ui.TextDisplay(f"**Carteira**\n{carteira} flingers\n-# Pode ser roubada"))
+        container.add_item(separador(visivel=False))
+        container.add_item(discord.ui.TextDisplay(f"**Banco**\n{banco} flingers\n-# Protegido contra roubos"))
+        container.add_item(separador())
+        container.add_item(discord.ui.TextDisplay(f"**Total**\n{carteira + banco} flingers"))
+
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(container)
+        await interaction.response.send_message(view=view, ephemeral=True)
 
     @app_commands.command(name="depositar", description="Guarde flingers da carteira no banco (o banco não pode ser roubado)")
     @app_commands.describe(quantidade="Quantidade a depositar, ou 'tudo'")
@@ -325,7 +459,8 @@ class EconomyCog(commands.Cog):
         pedido = _ler_quantidade(quantidade)
         if pedido is None:
             await interaction.response.send_message(
-                "❌ Informe um número maior que zero ou `tudo`.", ephemeral=True
+                view=_erro("Quantidade inválida", "Informe um número maior que zero ou `tudo`."),
+                ephemeral=True,
             )
             return
 
@@ -337,15 +472,15 @@ class EconomyCog(commands.Cog):
             ).fetchone()
 
             if not row:
-                erro = "❌ Você não está registrado neste servidor."
+                erro = "Você não está registrado neste servidor."
             else:
                 carteira, banco = row
                 valor = carteira if pedido == "tudo" else pedido
 
                 if carteira <= 0:
-                    erro = "❌ Você não tem flingers na carteira para depositar."
+                    erro = "Você não tem flingers na carteira para depositar."
                 elif valor > carteira:
-                    erro = f"❌ Você só tem **{carteira}** flingers na carteira."
+                    erro = f"Você só tem **{carteira}** flingers na carteira."
                 else:
                     conn.execute(
                         "UPDATE usuarios SET flingers = flingers - ?, banco = banco + ? "
@@ -356,13 +491,16 @@ class EconomyCog(commands.Cog):
                     banco += valor
 
         if erro:
-            await interaction.response.send_message(erro, ephemeral=True)
+            await interaction.response.send_message(view=_erro("Depósito não realizado", erro), ephemeral=True)
             return
 
         await interaction.response.send_message(
-            f"🏦 Você depositou **{valor}** flingers.\n"
-            f"👛 Carteira: **{carteira}** • 🏦 Banco: **{banco}**",
-            ephemeral=True
+            view=criar_aviso(
+                "Depósito realizado",
+                f"Você depositou **{valor}** flingers.\n-# Carteira: {carteira}  ·  Banco: {banco}",
+                discord.Colour.green(),
+            ),
+            ephemeral=True,
         )
 
     @app_commands.command(name="sacar", description="Retire flingers do banco para a carteira")
@@ -371,7 +509,8 @@ class EconomyCog(commands.Cog):
         pedido = _ler_quantidade(quantidade)
         if pedido is None:
             await interaction.response.send_message(
-                "❌ Informe um número maior que zero ou `tudo`.", ephemeral=True
+                view=_erro("Quantidade inválida", "Informe um número maior que zero ou `tudo`."),
+                ephemeral=True,
             )
             return
 
@@ -383,15 +522,15 @@ class EconomyCog(commands.Cog):
             ).fetchone()
 
             if not row:
-                erro = "❌ Você não está registrado neste servidor."
+                erro = "Você não está registrado neste servidor."
             else:
                 carteira, banco = row
                 valor = banco if pedido == "tudo" else pedido
 
                 if banco <= 0:
-                    erro = "❌ Você não tem flingers no banco para sacar."
+                    erro = "Você não tem flingers no banco para sacar."
                 elif valor > banco:
-                    erro = f"❌ Você só tem **{banco}** flingers no banco."
+                    erro = f"Você só tem **{banco}** flingers no banco."
                 else:
                     conn.execute(
                         "UPDATE usuarios SET banco = banco - ?, flingers = flingers + ? "
@@ -402,21 +541,31 @@ class EconomyCog(commands.Cog):
                     banco -= valor
 
         if erro:
-            await interaction.response.send_message(erro, ephemeral=True)
+            await interaction.response.send_message(view=_erro("Saque não realizado", erro), ephemeral=True)
             return
 
         # Por padrão só quem sacou vê. Com SACAR_CHANCE_PUBLICO de chance, todo mundo vê
         # (sem revelar o saldo do banco, só o que foi sacado e o que ficou solto na carteira).
         if random.random() < SACAR_CHANCE_PUBLICO:
             await interaction.response.send_message(
-                f"👀 {interaction.user.mention} foi ao banco e sacou **{valor}** flingers! "
-                f"Agora está com **{carteira}** flingers soltos na carteira... 🥷"
+                view=criar_aviso(
+                    "Saque no banco",
+                    f"{interaction.user.mention} sacou **{valor}** flingers.\n"
+                    f"Agora está com **{carteira}** flingers soltos na carteira.",
+                    discord.Colour.gold(),
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         else:
             await interaction.response.send_message(
-                f"👛 Você sacou **{valor}** flingers. Lembre: dinheiro na carteira pode ser roubado!\n"
-                f"👛 Carteira: **{carteira}** • 🏦 Banco: **{banco}**",
-                ephemeral=True
+                view=criar_aviso(
+                    "Saque realizado",
+                    f"Você sacou **{valor}** flingers.\n"
+                    f"-# Carteira: {carteira}  ·  Banco: {banco}\n"
+                    f"-# Dinheiro na carteira pode ser roubado.",
+                    discord.Colour.green(),
+                ),
+                ephemeral=True,
             )
 
     @app_commands.command(name="roubar", description="Tente roubar flingers da carteira de outro usuário")
@@ -427,10 +576,14 @@ class EconomyCog(commands.Cog):
         agora    = datetime.now(timezone.utc)
 
         if vitima.bot:
-            await interaction.response.send_message("❌ Você não pode roubar um bot.", ephemeral=True)
+            await interaction.response.send_message(
+                view=_erro("Alvo inválido", "Você não pode roubar um bot."), ephemeral=True
+            )
             return
         if vitima.id == ladrao.id:
-            await interaction.response.send_message("❌ Você não pode roubar a si mesmo.", ephemeral=True)
+            await interaction.response.send_message(
+                view=_erro("Alvo inválido", "Você não pode roubar a si mesmo."), ephemeral=True
+            )
             return
 
         # Cooldown entre tentativas
@@ -440,100 +593,65 @@ class EconomyCog(commands.Cog):
             if decorrido < ROUBO_COOLDOWN_SEGUNDOS:
                 restante = int(ROUBO_COOLDOWN_SEGUNDOS - decorrido)
                 await interaction.response.send_message(
-                    f"🕵️ A polícia está de olho! Tente novamente em {restante // 60}m{restante % 60}s.",
-                    ephemeral=True
+                    view=criar_aviso(
+                        "A polícia está de olho",
+                        f"Tente novamente em {restante // 60}m{restante % 60}s.",
+                        discord.Colour.orange(),
+                    ),
+                    ephemeral=True,
                 )
                 return
 
-        erro      = None
-        resultado = None   # "sucesso" | "falha" | "preso"
-        detalhes  = {}
-
-        with transacao() as conn:
-            l = conn.execute(
-                "SELECT flingers, banco FROM usuarios WHERE id = ? AND guild_id = ?",
-                (ladrao.id, guild_id)
-            ).fetchone()
-            v = conn.execute(
-                "SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?",
-                (vitima.id, guild_id)
-            ).fetchone()
-
-            if not l:
-                erro = "❌ Você não está registrado neste servidor."
-            elif not v:
-                erro = f"❌ {vitima.mention} não está registrado neste servidor."
-            elif v[0] <= 0:
-                erro = f"❌ {vitima.mention} não tem nada na carteira para roubar."
-            else:
-                carteira_ladrao, banco_ladrao = l
-                carteira_vitima = v[0]
-
-                sorteio = random.randint(1, 100)
-
-                if sorteio <= ROUBO_CHANCE_SUCESSO:
-                    # Sucesso: entre 50 e 10% da carteira (mínimo de teto = 50).
-                    # Se a carteira tiver menos de 50, rouba tudo que tiver.
-                    limite = max(ROUBO_VALOR_MINIMO, int(carteira_vitima * ROUBO_PERCENTUAL_MAXIMO))
-                    valor  = min(carteira_vitima, random.randint(ROUBO_VALOR_MINIMO, limite))
-
-                    conn.execute(
-                        "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ?",
-                        (valor, vitima.id, guild_id)
-                    )
-                    conn.execute(
-                        "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
-                        (valor, ladrao.id, guild_id)
-                    )
-                    resultado = "sucesso"
-                    detalhes  = {"valor": valor}
-
-                elif sorteio <= ROUBO_CHANCE_SUCESSO + ROUBO_CHANCE_FALHA:
-                    # Falha: perde 100, pode ficar negativo (devendo)
-                    conn.execute(
-                        "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ?",
-                        (ROUBO_PENALIDADE_FALHA, ladrao.id, guild_id)
-                    )
-                    resultado = "falha"
-                    detalhes  = {"novo_saldo": carteira_ladrao - ROUBO_PENALIDADE_FALHA}
-
-                else:
-                    # Preso: perde 10% de tudo (carteira positiva + banco)
-                    multa_carteira = int(max(carteira_ladrao, 0) * ROUBO_PERCENTUAL_PRISAO)
-                    multa_banco    = int(banco_ladrao * ROUBO_PERCENTUAL_PRISAO)
-
-                    conn.execute(
-                        "UPDATE usuarios SET flingers = flingers - ?, banco = banco - ? "
-                        "WHERE id = ? AND guild_id = ?",
-                        (multa_carteira, multa_banco, ladrao.id, guild_id)
-                    )
-                    resultado = "preso"
-                    detalhes  = {"multa": multa_carteira + multa_banco}
-
-        if erro:
-            await interaction.response.send_message(erro, ephemeral=True)
-            return
-
-        # Só conta cooldown se a tentativa realmente aconteceu
+        # Reserva o cooldown já: evita dois /roubar simultâneos do mesmo usuário
+        # enquanto a transação roda. É devolvido se a tentativa não acontecer.
         self.ultimo_roubo[(ladrao.id, guild_id)] = agora
 
+        # Responde ao Discord ANTES de mexer no banco (o lock do SQLite pode demorar)
+        await interaction.response.defer()
+
+        try:
+            erro, resultado, detalhes = await asyncio.to_thread(
+                _executar_roubo, ladrao.id, vitima.id, vitima.mention, guild_id
+            )
+        except Exception as e:
+            self.ultimo_roubo.pop((ladrao.id, guild_id), None)
+            print(f"[Economy] Erro no /roubar: {e!r}")
+            await interaction.followup.send(
+                view=_erro("Roubo não realizado", "Algo deu errado ao processar o roubo. Tente de novo.")
+            )
+            return
+
+        if erro:
+            # a tentativa não aconteceu: devolve o cooldown
+            self.ultimo_roubo.pop((ladrao.id, guild_id), None)
+            await interaction.followup.send(view=_erro("Roubo não realizado", erro))
+            return
+
         if resultado == "sucesso":
-            await interaction.response.send_message(
-                f"🥷 {ladrao.mention} roubou **{detalhes['valor']} flingers** de {vitima.mention}! "
-                f"Dica: guarde seu dinheiro no banco com `/depositar`."
+            view = criar_aviso(
+                "Roubo bem-sucedido",
+                f"{ladrao.mention} roubou **{detalhes['valor']} flingers** de {vitima.mention}.\n"
+                f"-# Guarde seu dinheiro no banco com /depositar.",
+                discord.Colour.green(),
             )
         elif resultado == "falha":
             saldo = detalhes["novo_saldo"]
-            extra = f" Agora você está devendo **{abs(saldo)}** flingers." if saldo < 0 else ""
-            await interaction.response.send_message(
-                f"💥 {ladrao.mention} tentou roubar {vitima.mention}, mas deu tudo errado e perdeu "
-                f"**{ROUBO_PENALIDADE_FALHA} flingers**!{extra}"
+            extra = f"\nAgora você está devendo **{abs(saldo)}** flingers." if saldo < 0 else ""
+            view = criar_aviso(
+                "Roubo fracassado",
+                f"{ladrao.mention} tentou roubar {vitima.mention}, mas deu tudo errado e perdeu "
+                f"**{ROUBO_PENALIDADE_FALHA} flingers**.{extra}",
+                discord.Colour.orange(),
             )
         else:
-            await interaction.response.send_message(
-                f"🚔 {ladrao.mention} foi **preso** tentando roubar {vitima.mention}! "
-                f"Pagou **{detalhes['multa']} flingers** em multa e fiança."
+            view = criar_aviso(
+                "Preso em flagrante",
+                f"{ladrao.mention} foi preso tentando roubar {vitima.mention}.\n"
+                f"Pagou **{detalhes['multa']} flingers** em multa e fiança.",
+                discord.Colour.red(),
             )
+
+        await interaction.followup.send(view=view)
 
     @app_commands.command(name="trabalhar", description="Trabalhe e ganhe flingers (10min de cooldown)")
     async def trabalhar(self, interaction: discord.Interaction):
@@ -548,7 +666,12 @@ class EconomyCog(commands.Cog):
             minutos  = restante // 60
             segundos = restante % 60
             return await interaction.response.send_message(
-                f"⏳ Você está cansado! Tente novamente em {minutos}m{segundos}s.", ephemeral=True
+                view=criar_aviso(
+                    "Você está cansado",
+                    f"Tente novamente em {minutos}m{segundos}s.",
+                    discord.Colour.orange(),
+                ),
+                ephemeral=True,
             )
 
         with sqlite3.connect(DB_PATH) as conn:
@@ -573,105 +696,161 @@ class EconomyCog(commands.Cog):
         self.ultimo_trabalho[(user_id, guild_id, "cooldown")] = cooldown
 
         if hora_extra:
-            await interaction.response.send_message(
-                f"⚡ {interaction.user.mention}, você fez **hora extra** e ganhou **{ganho} flingers!** "
-                f"(5x bônus!) Mas está exausto... descanse por **20 minutos**."
+            view = criar_aviso(
+                "Hora extra",
+                f"{interaction.user.mention} fez hora extra e ganhou **{ganho} flingers** (bônus de 5x).\n"
+                f"-# Exausto: descanse por 20 minutos.",
+                discord.Colour.gold(),
             )
         else:
-            await interaction.response.send_message(
-                f"🛠️ {interaction.user.mention}, você trabalhou duro e ganhou **{ganho} flingers!**"
+            view = criar_aviso(
+                "Trabalho concluído",
+                f"{interaction.user.mention} trabalhou duro e ganhou **{ganho} flingers**.",
+                discord.Colour.green(),
             )
+
+        await interaction.response.send_message(
+            view=view, allowed_mentions=discord.AllowedMentions.none()
+        )
 
     @app_commands.command(name="status_gerador", description="Mostra o status atual do gerador de texto")
     async def status_gerador(self, interaction: discord.Interaction):
         agora  = datetime.now(timezone.utc)
         estado = self._estado(interaction.guild_id)
         ativo  = modulo_ativo(interaction.guild_id, "gerador")
-        status = "🟢 **ATIVO**" if ativo else "🔴 **DESABILITADO**"
 
         minutos_min = GERADOR_INTERVALO_SEGUNDOS[0] // 60
         minutos_max = GERADOR_INTERVALO_SEGUNDOS[1] // 60
 
-        embed = discord.Embed(
-            title="📊 Status do Gerador de Texto",
-            color=discord.Color.green() if ativo else discord.Color.red()
+        container = discord.ui.Container(
+            accent_colour=discord.Colour.green() if ativo else discord.Colour.red()
         )
-        embed.add_field(name="Status",    value=status,              inline=True)
-        embed.add_field(name="Intervalo", value=f"A cada {minutos_min}–{minutos_max} minutos", inline=True)
+        container.add_item(discord.ui.TextDisplay("## Gerador de texto"))
+        container.add_item(separador())
+        container.add_item(discord.ui.TextDisplay(f"**Status**\n{'Ativo' if ativo else 'Desabilitado'}"))
+        container.add_item(separador(visivel=False))
+        container.add_item(discord.ui.TextDisplay(f"**Intervalo**\nA cada {minutos_min} a {minutos_max} minutos"))
 
         if estado["can_win"] and estado["posted_at"]:
             restante = GERADOR_TEMPO_RESPOSTA_SEGUNDOS - int((agora - estado["posted_at"]).total_seconds())
-            embed.add_field(name="Desafio ativo", value=f"⏳ Expira em {max(restante, 0)}s", inline=False)
+            container.add_item(separador(visivel=False))
+            container.add_item(discord.ui.TextDisplay(f"**Desafio ativo**\nExpira em {max(restante, 0)}s"))
         elif estado["cooldown_ate"] and agora < estado["cooldown_ate"]:
             restante = int((estado["cooldown_ate"] - agora).total_seconds())
             minutos  = restante // 60
             segundos = restante % 60
-            embed.add_field(name="Cooldown ativo", value=f"⏳ Próximo desafio em {minutos}m{segundos}s", inline=False)
+            container.add_item(separador(visivel=False))
+            container.add_item(discord.ui.TextDisplay(f"**Cooldown ativo**\nPróximo desafio em {minutos}m{segundos}s"))
 
-        embed.set_footer(text="Use /modulo para ativar ou desativar.")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        container.add_item(separador())
+        container.add_item(discord.ui.TextDisplay("-# Use /modulo para ativar ou desativar."))
 
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(container)
+        await interaction.response.send_message(view=view, ephemeral=True)
+
+    # ──────────────────────────────────────────
+    #  Comandos de administração
+    # ──────────────────────────────────────────
 
     @app_commands.command(name="admin_add_flingers", description="[Admin] Adiciona flingers a um usuário.")
     @app_commands.describe(usuario="Usuário que receberá os flingers", quantidade="Quantidade a adicionar")
-    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
     async def admin_add_flingers(self, interaction: discord.Interaction, usuario: discord.Member, quantidade: int):
-        if quantidade <= 0:
-            await interaction.response.send_message("❌ A quantidade deve ser maior que zero.", ephemeral=True)
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(view=_sem_permissao(), ephemeral=True)
             return
 
-        with sqlite3.connect(DB_PATH) as conn:
-            c = conn.cursor()
-            c.execute("SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?", (usuario.id, interaction.guild_id))
-            row = c.fetchone()
-            if not row:
-                await interaction.response.send_message(f"❌ {usuario.mention} não está registrado neste servidor.", ephemeral=True)
-                return
-
-            c.execute(
-            "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
-            (quantidade, usuario.id, interaction.guild_id)
+        if quantidade <= 0:
+            await interaction.response.send_message(
+                view=_erro("Quantidade inválida", "A quantidade deve ser maior que zero."), ephemeral=True
             )
-            conn.commit()
-            novo_saldo = row[0] + quantidade
+            return
 
-        embed = discord.Embed(title="💰 Flingers adicionados", color=discord.Color.green())
-        embed.add_field(name="Usuário",        value=usuario.mention,   inline=True)
-        embed.add_field(name="Adicionado",     value=f"+{quantidade} 💵", inline=True)
-        embed.add_field(name="Novo saldo (carteira)", value=f"{novo_saldo} 💵", inline=True)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        novo_saldo = None
+        with transacao() as conn:
+            row = conn.execute(
+                "SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?",
+                (usuario.id, interaction.guild_id)
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
+                    (quantidade, usuario.id, interaction.guild_id)
+                )
+                novo_saldo = row[0] + quantidade
+
+        if novo_saldo is None:
+            await interaction.response.send_message(
+                view=_erro("Não registrado", f"{usuario.mention} não está registrado neste servidor."),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.send_message(
+            view=criar_aviso(
+                "Flingers adicionados",
+                f"**Usuário**\n{usuario.mention}\n\n"
+                f"**Adicionado**\n+{quantidade} flingers\n\n"
+                f"**Novo saldo da carteira**\n{novo_saldo} flingers",
+                discord.Colour.green(),
+            ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         print(f"[Economy] Admin {interaction.user} adicionou {quantidade} flingers para {usuario} na guild {interaction.guild_id}.")
 
-    @app_commands.command(name="admin_remove_flingers", description="[Admin] Remove flingers de um usuário.")
+    @app_commands.command(name="admin_remove_flingers", description="[Admin] Remove flingers de um usuário (o saldo pode ficar negativo).")
     @app_commands.describe(usuario="Usuário que perderá os flingers", quantidade="Quantidade a remover")
-    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
     async def admin_remove_flingers(self, interaction: discord.Interaction, usuario: discord.Member, quantidade: int):
-        if quantidade <= 0:
-            await interaction.response.send_message("❌ A quantidade deve ser maior que zero.", ephemeral=True)
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(view=_sem_permissao(), ephemeral=True)
             return
 
-        with sqlite3.connect(DB_PATH) as conn:
-            c = conn.cursor()
-            c.execute("SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?", (usuario.id, interaction.guild_id))
-            row = c.fetchone()
-            if not row:
-                await interaction.response.send_message(f"❌ {usuario.mention} não está registrado neste servidor.", ephemeral=True)
-                return
-
-            novo_saldo = max(0, row[0] - quantidade)
-            c.execute(
-            "UPDATE usuarios SET flingers = ? WHERE id = ? AND guild_id = ?",
-            (novo_saldo, usuario.id, interaction.guild_id)
+        if quantidade <= 0:
+            await interaction.response.send_message(
+                view=_erro("Quantidade inválida", "A quantidade deve ser maior que zero."), ephemeral=True
             )
-            conn.commit()
+            return
 
-        removido = row[0] - novo_saldo
-        embed = discord.Embed(title="💸 Flingers removidos", color=discord.Color.red())
-        embed.add_field(name="Usuário",    value=usuario.mention,    inline=True)
-        embed.add_field(name="Removido",   value=f"-{removido} 💵",  inline=True)
-        embed.add_field(name="Novo saldo (carteira)", value=f"{novo_saldo} 💵", inline=True)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-        print(f"[Economy] Admin {interaction.user} removeu {removido} flingers de {usuario} na guild {interaction.guild_id}.")
+        novo_saldo = None
+        with transacao() as conn:
+            row = conn.execute(
+                "SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?",
+                (usuario.id, interaction.guild_id)
+            ).fetchone()
+            if row:
+                # Sem piso em zero: se o usuário não tiver o suficiente, fica devendo.
+                conn.execute(
+                    "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ?",
+                    (quantidade, usuario.id, interaction.guild_id)
+                )
+                novo_saldo = row[0] - quantidade
+
+        if novo_saldo is None:
+            await interaction.response.send_message(
+                view=_erro("Não registrado", f"{usuario.mention} não está registrado neste servidor."),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        texto = (
+            f"**Usuário**\n{usuario.mention}\n\n"
+            f"**Removido**\n-{quantidade} flingers\n\n"
+            f"**Novo saldo da carteira**\n{novo_saldo} flingers"
+        )
+        if novo_saldo < 0:
+            texto += f"\n-# O usuário ficou devendo {abs(novo_saldo)} flingers."
+
+        await interaction.response.send_message(
+            view=criar_aviso("Flingers removidos", texto, discord.Colour.red()),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        print(f"[Economy] Admin {interaction.user} removeu {quantidade} flingers de {usuario} na guild {interaction.guild_id}.")
 
 
 async def setup(bot):

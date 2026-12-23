@@ -1,13 +1,26 @@
 """
-Quest pessoal de anime: /anime_aleatorio, reroll, compra de cooldown, /anime_quests,
-/anime_abandonar, /anime_mural e a verificação das quests aceitas (inclusive as de origem
-'guilda', criadas pelo anime_pedido.py).
+Quest pessoal de anime: /quest_anime, reroll, compra de cooldown, /anime_abandonar e a
+verificação das quests aceitas (inclusive as de origem 'guilda', criadas pelo anime_pedido.py).
+A listagem (/quest_lista) e o mural (/quest_mural) ficam em quest_geral.py, juntando anime e mangá.
+
+A conta do MAL/AniList usada na quest vem do Discord vinculado no /mal_entrar (coluna
+mal_usuarios.discord); o campo `usuario` do comando é opcional (ver _resolver_conta em anime_utils).
 
 A oferta da quest usa Discord Components V2 (discord.py 2.6+): banner no topo, informações
-em texto com a capa à direita e os botões Aceitar / Recusar / Reroll dentro do próprio card.
+em texto com a capa à direita e os botões Aceitar / Recusar / Reroll / Duo dentro do próprio card.
+
+Duo: o botão 🤝 abre um modal para escolher outra pessoa; ela recebe um convite (Sim/Não) no
+canal e, se aceitar, as duas ficam com a quest e cada uma recebe a recompensa ao completar o
+anime. A lógica fica em cogs/utils/duo_utils.py.
+
+Quando uma quest é concluída, a recompensa aparece no PRÓPRIO card de "Completou" do MAL Tracker
+(ao lado da nota, com o emoji da origem no canto inferior direito: wheel = roleta, quest =
+pessoal/guilda, raid = raid; são os emojis de aplicativo do Developer Portal). Para isso o MAL
+Tracker chama `conferir_quests` antes de montar os cards. Só quando não há card de atualização
+para juntar (item filtrado, conferência fora do ciclo etc.) o bot posta um card próprio da quest.
+O gerador desse card próprio vive em cogs/utils/conclusao_utils.py (compartilhado com a raid).
 """
 import asyncio
-import math
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -31,19 +44,27 @@ from cogs.utils.anime_utils import (
     _agora,
     _anexos,
     _calcular_oferta,
+    _contas_do_discord,
     _container_quest,
     _dados_card,
     _embed_quest,
     _fmt_data,
-    _fmt_dias_restantes,
     _fmt_venc,
     _ids_vistos,
     _mal_registrado_no_servidor,
     _max_quests,
-    _raids_ativas,
+    _resolver_conta,
     _rodape_quest,
     _status_do_snapshot,
     _usuario_registrado,
+)
+from cogs.utils.conclusao_utils import CardsConclusao, texto_abandono
+from cogs.utils.duo_utils import (
+    SeletorDuoModal,
+    aceitar_duo_quest,
+    enviar_convite,
+    oferta_aberta,
+    validar_parceiro,
 )
 # GENEROS e DECADAS agora vivem em modificadores.py (compartilhados com o mangá)
 from cogs.utils.modificadores import DECADAS, GENEROS, obter_modificadores
@@ -57,7 +78,7 @@ COR_ACEITA = 0x57F287
 COR_RECUSADA = 0xED4245
 COR_EXPIRADA = 0x95A5A6
 
-# Filtros pagos do /anime_aleatorio: cada um custa o valor abaixo (os dois juntos somam).
+# Filtros pagos do /quest_anime: cada um custa o valor abaixo (os dois juntos somam).
 # O débito acontece quando a oferta é criada (anime encontrado); se nenhum anime servir,
 # ou se o AniList falhar, nada é cobrado. Não há reembolso se a oferta for recusada/expirar.
 CUSTO_FILTRO_GENERO = 100
@@ -75,6 +96,9 @@ CUSTO_COMPRAR_COOLDOWN = 500
 # Os modificadores semanal (gênero) e sazonal (década) são aplicados no sorteio via
 # `mods` (ver cogs/utils/modificadores.py); GENEROS e DECADAS também ficam lá.
 
+# Emojis/subtítulos do card de conclusão: ver EMOJI_POR_ORIGEM e SUBTITULO_POR_ORIGEM em
+# cogs/utils/conclusao_utils.py.
+
 
 # ------------------------------- BANCO ---------------------------------
 # Limite de 12h entre pedidos vale por usuário em cada servidor (os flingers também são
@@ -87,8 +111,8 @@ CUSTO_COMPRAR_COOLDOWN = 500
 # anime_quests.cooldown_pago: 1 na última quest do usuário quando ele compra o
 # cooldown (ver _comprar_cooldown); zera a espera até o próximo pedido.
 #
-# anime_quests.origem: 'pessoal' (/anime_aleatorio) ou 'guilda' (pedido da guilda).
-# Só as 'pessoal' contam no cooldown.
+# anime_quests.origem: 'pessoal' (/quest_anime) ou 'guilda' (pedido da guilda).
+# Só as 'pessoal' contam no cooldown. A quest de quem é convidado num duo nasce 'guilda'.
 
 def _recusas_seguidas(guild_id: int) -> int:
     """Quantas quests foram recusadas neste servidor desde a última aceita."""
@@ -136,6 +160,7 @@ def _quests_ativas(discord_id: int, guild_id: int) -> list[tuple]:
         rows = conn.execute(
             "SELECT id, titulo, mal_id, recompensa, expira_em, origem FROM anime_quests "
             "WHERE discord_id = ? AND guild_id = ? AND status = 'aceita' "
+            "AND origem != 'roleta' "
             "AND (expira_em IS NULL OR expira_em > ?) ORDER BY aceita_em",
             (discord_id, guild_id, _agora()),
         ).fetchall()
@@ -143,17 +168,20 @@ def _quests_ativas(discord_id: int, guild_id: int) -> list[tuple]:
     return rows
 
 
-def _quests_do_servidor(guild_id: int) -> list[tuple]:
-    """Quests ativas do servidor: (discord_id, titulo, mal_id, recompensa, expira_em)."""
+def _mal_ids_ativos(discord_id: int, guild_id: int) -> list[int]:
+    """
+    mal_ids das quests aceitas do usuário (qualquer origem: pessoal, guilda e roleta).
+    Usado para não sortear de novo um anime que já está em andamento. A roleta não ocupa
+    vaga, mas o anime continua pendente, por isso entra aqui.
+    """
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT discord_id, titulo, mal_id, recompensa, expira_em FROM anime_quests "
-            "WHERE guild_id = ? AND status = 'aceita' "
-            "AND (expira_em IS NULL OR expira_em > ?) ORDER BY aceita_em",
-            (guild_id, _agora()),
+            "SELECT mal_id FROM anime_quests "
+            "WHERE discord_id = ? AND guild_id = ? AND status = 'aceita'",
+            (discord_id, guild_id),
         ).fetchall()
     conn.close()
-    return rows
+    return [int(r[0]) for r in rows if r[0] is not None]
 
 
 def _segundos_restantes(criada_em: str) -> int:
@@ -281,24 +309,36 @@ def _aceitar_quest(quest_id: int) -> tuple[str | None, str | None]:
     """
     Aceita a oferta e zera o contador de recusas.
     Retorna (data_limite_iso, None) se aceitou, ou (None, motivo) com motivo
-    "indisponivel" (oferta não está mais aberta) ou "limite" (já tem o máximo de quests
+    "indisponivel" (oferta não está mais aberta), "duplicada" (o usuário já tem uma quest
+    aceita com o mesmo anime, de qualquer origem) ou "limite" (já tem o máximo de quests
     ativas: MAX_QUESTS_ATIVAS, +1 com o slot extra da loja).
     """
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute("BEGIN IMMEDIATE")  # serializa com o aceite de pedidos da guilda
         row = conn.execute(
-            "SELECT discord_id, guild_id, prazo_dias FROM anime_quests "
+            "SELECT discord_id, guild_id, prazo_dias, mal_id FROM anime_quests "
             "WHERE id = ? AND status = 'oferecida'", (quest_id,)
         ).fetchone()
         if not row:
             return None, "indisponivel"
-        discord_id, guild_id, prazo = row
+        discord_id, guild_id, prazo, mal_id = row
 
-        # limite de quests ativas por usuário (base + slot extra, lido na mesma transação)
+        # mesmo anime já aceito (outra oferta aberta, pedido da guilda, roleta...)
+        duplicada = conn.execute(
+            "SELECT 1 FROM anime_quests WHERE discord_id = ? AND guild_id = ? "
+            "AND mal_id = ? AND status = 'aceita' AND id != ?",
+            (discord_id, guild_id, mal_id, quest_id),
+        ).fetchone()
+        if duplicada:
+            return None, "duplicada"
+
+        # limite de quests ativas por usuário (base + slot extra, lido na mesma transação).
+        # A roleta tem limite próprio e não ocupa vaga.
         ativas = conn.execute(
             "SELECT COUNT(*) FROM anime_quests WHERE discord_id = ? AND guild_id = ? "
-            "AND status = 'aceita' AND (expira_em IS NULL OR expira_em > ?)",
+            "AND status = 'aceita' AND origem != 'roleta' "
+            "AND (expira_em IS NULL OR expira_em > ?)",
             (discord_id, guild_id, _agora())
         ).fetchone()[0]
         tem_slot = conn.execute(
@@ -378,15 +418,17 @@ def _abandonar_quest(discord_id: int, guild_id: int, quest_id: int) -> str | Non
         conn.close()
 
 
-def _verificar_quests() -> tuple[list[dict], list[dict]]:
+def _verificar_quests() -> tuple[list[dict], list[dict], list[dict]]:
     """
-    Confere as quests aceitas (pessoais e de pedidos da guilda):
+    Confere as quests aceitas (pessoais, de pedidos da guilda e da roleta):
       - anime 'completed' no snapshot (atualizado depois de aceitar e dentro do
         prazo): marca como completa e credita os flingers na mesma transação;
       - prazo estourado: marca como vencida.
-    Retorna (pagas, vencidas). Bloqueante: use asyncio.to_thread.
+    Retorna (pagas, vencidas, abandonadas). Bloqueante: use asyncio.to_thread.
+    Dropado depois de aceitar (e dentro do prazo): vira 'abandonada' sozinha (vale para
+    pessoal, guilda e roleta).
     """
-    pagas, vencidas = [], []
+    pagas, vencidas, abandonadas = [], [], []
     conn = sqlite3.connect(DB_PATH, timeout=10)
     try:
         quests = conn.execute(
@@ -403,13 +445,15 @@ def _verificar_quests() -> tuple[list[dict], list[dict]]:
                 (username, int(mal_id)),
             ).fetchone()
 
-            completo, atualizado = False, None
+            completo, dropado, atualizado = False, False, None
             if row:
                 snapshot, atualizado = row
-                completo = _status_do_snapshot(snapshot) == "completed"
-                # ignora "completed" anterior ao aceite da quest
-                if completo and atualizado and aceita_em and atualizado < aceita_em:
-                    completo = False
+                status_lista = _status_do_snapshot(snapshot)
+                completo = status_lista == "completed"
+                dropado = status_lista == "dropped"
+                # ignora "completed"/"dropped" anteriores à entrada (aceite) do usuário
+                if atualizado and aceita_em and atualizado < aceita_em:
+                    completo = dropado = False
             no_prazo = not (expira_em and atualizado and atualizado > expira_em)
 
             if completo and no_prazo:
@@ -432,7 +476,22 @@ def _verificar_quests() -> tuple[list[dict], list[dict]]:
                     continue
                 conn.commit()
                 pagas.append({"discord_id": discord_id, "guild_id": guild_id,
-                              "titulo": titulo, "recompensa": recompensa, "origem": origem})
+                              "titulo": titulo, "recompensa": recompensa, "origem": origem,
+                              "mal_username": username, "mal_id": mal_id})
+
+            elif dropado and no_prazo:
+                # o item foi dropado depois de entrar: abandona sozinho, sem o usuário pedir
+                cur = conn.execute(
+                    "UPDATE anime_quests SET status = 'abandonada' "
+                    "WHERE id = ? AND status = 'aceita'",
+                    (qid,),
+                )
+                conn.commit()
+                if cur.rowcount == 1:
+                    abandonadas.append({"discord_id": discord_id, "guild_id": guild_id,
+                                        "titulo": titulo, "origem": origem,
+                                        "mal_username": username, "mal_id": mal_id,
+                                        "tipo": "anime", "evento": "abandonada"})
 
             elif expira_em and agora > expira_em:
                 cur = conn.execute(
@@ -444,7 +503,7 @@ def _verificar_quests() -> tuple[list[dict], list[dict]]:
                     vencidas.append({"discord_id": discord_id, "titulo": titulo})
     finally:
         conn.close()
-    return pagas, vencidas
+    return pagas, vencidas, abandonadas
 
 
 # ------------------------------ EMBEDS ---------------------------------
@@ -458,40 +517,10 @@ def _embed_oferta(anime: dict, minutos: int, recompensa: int, prazo: int,
                         filtros, custo, rerolls, total_rerolls=len(CUSTOS_REROLL), mods=mods)
 
 
-def _paginas_mural(rows: list[tuple], por_pagina: int = 8) -> list[discord.Embed]:
-    """Monta as páginas do mural (uma embed por página), em layout limpo, sem emotes."""
-    if not rows:
-        return [discord.Embed(
-            title="Mural de quests",
-            description="Nenhuma quest ativa neste servidor.",
-            color=COR_EMBED
-        )]
-
-    paginas = []
-    total_paginas = math.ceil(len(rows) / por_pagina)
-    for i in range(total_paginas):
-        blocos = []
-        for n, (discord_id, titulo, mal_id, recompensa, expira_em) in enumerate(
-            rows[i * por_pagina:(i + 1) * por_pagina], start=i * por_pagina + 1
-        ):
-            titulo = titulo.replace("[", "(").replace("]", ")")
-            valor = f"{recompensa:,}".replace(",", ".")
-            blocos.append(
-                f"<@{discord_id}> - [{titulo}](https://myanimelist.net/anime/{mal_id})\n"
-                f"{valor} flingers · {_fmt_dias_restantes(expira_em)}"
-            )
-        embed = discord.Embed(
-            title="Mural de quests", description="\n\n".join(blocos), color=COR_EMBED
-        )
-        embed.set_footer(text=f"Página {i + 1}/{total_paginas} · {len(rows)} quest(s) ativa(s)")
-        paginas.append(embed)
-    return paginas
-
-
 # -------------------------------- VIEWS --------------------------------
 class QuestView(discord.ui.LayoutView):
     """
-    Oferta de quest em Components V2: card com banner + Aceitar / Recusar / Reroll.
+    Oferta de quest em Components V2: card com banner + Aceitar / Recusar / Reroll / Duo.
 
     `dados` é o dict do card (ver _dados_card em anime_utils, mais `capa_png` com a capa já
     pronta para o Thumbnail); o reroll troca ele e o card é remontado por `_montar`. A cada
@@ -501,7 +530,8 @@ class QuestView(discord.ui.LayoutView):
     `ctx` guarda o que o reroll precisa para sortear de novo com os mesmos critérios:
     usuario, formato, min_eps, max_eps, genero, decada, ids, ultima, filtros,
     custo_filtros, mods (modificadores semanal/sazonal vigentes quando a oferta foi criada)
-    e oferecidos (mal_ids já mostrados nesta oferta, para não repetir).
+    e oferecidos (mal_ids a não repetir: os já mostrados nesta oferta e os animes que o
+    usuário já tem em quests ativas).
     """
 
     def __init__(self, cog: "QuestCog", quest_id: int, discord_id: int,
@@ -538,6 +568,10 @@ class QuestView(discord.ui.LayoutView):
                     style=discord.ButtonStyle.secondary, emoji="🎲")
                 reroll.callback = self._cb_reroll
                 botoes_lista.append(reroll)
+            duo = discord.ui.Button(
+                label="Duo", style=discord.ButtonStyle.primary, emoji="🤝")
+            duo.callback = self._cb_duo
+            botoes_lista.append(duo)
             acoes = discord.ui.ActionRow(*botoes_lista)
 
         if rodape is None:
@@ -580,6 +614,13 @@ class QuestView(discord.ui.LayoutView):
         if await self._bloqueado(interaction):
             return
         expira, motivo = await asyncio.to_thread(_aceitar_quest, self.quest_id)
+        if expira is None and motivo == "duplicada":
+            await interaction.response.send_message(
+                "📜 Você já tem uma quest ativa com esse anime. "
+                "Recuse esta oferta ou use o reroll para trocar.",
+                ephemeral=True
+            )
+            return
         if expira is None and motivo == "limite":
             limite = await asyncio.to_thread(_max_quests, self.discord_id, self.guild_id)
             await interaction.response.send_message(
@@ -673,6 +714,37 @@ class QuestView(discord.ui.LayoutView):
         finally:
             self.ocupado = False
 
+    async def _cb_duo(self, interaction: discord.Interaction):
+        """Abre o dialog para escolher com quem fazer a quest em duo."""
+        if await self._bloqueado(interaction):
+            return
+        if await asyncio.to_thread(oferta_aberta, self.quest_id) is None:
+            await interaction.response.send_message(
+                "Essa quest não está mais disponível.", ephemeral=True
+            )
+            return
+
+        async def escolheu(inter: discord.Interaction, parceiro):
+            await self.cog.convidar_duo(inter, self, parceiro)
+
+        await interaction.response.send_modal(SeletorDuoModal(escolheu))
+
+    async def finalizar_duo(self, parceiro, expira: str):
+        """Chamado quando o convidado aceita: põe o card no estado 'aceita' (sem botões)."""
+        self._montar(
+            cor=COR_ACEITA, botoes=False,
+            rodape=f"Quest aceita em duo com {parceiro.display_name}! "
+                   f"Marque como Completed no MAL até {_fmt_data(expira)}.",
+        )
+        self.stop()
+        if self.message:
+            try:
+                await self.message.edit(
+                    view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
+                )
+            except discord.HTTPException:
+                pass
+
     async def on_timeout(self):
         fechou = await asyncio.to_thread(_fechar_quest, self.quest_id, "expirada")
         if fechou and self.message:
@@ -715,44 +787,15 @@ class ComprarCooldownView(discord.ui.View):
         self.stop()
         if resultado == "ok":
             texto = (f"✅ Espera paga (−{CUSTO_COMPRAR_COOLDOWN} flingers)! "
-                     "Já pode usar `/anime_aleatorio` de novo.")
+                     "Já pode usar `/quest_anime` de novo.")
         else:  # sem_cooldown: a espera acabou enquanto a mensagem estava aberta
-            texto = "Você já pode pedir uma nova quest com `/anime_aleatorio`. Nada foi cobrado."
+            texto = "Você já pode pedir uma nova quest com `/quest_anime`. Nada foi cobrado."
         await interaction.response.edit_message(content=texto, view=None)
 
     async def on_timeout(self):
         if self.interaction:
             try:
                 await self.interaction.edit_original_response(view=None)
-            except discord.HTTPException:
-                pass
-
-
-class MuralView(discord.ui.View):
-    """Navegação entre as páginas do mural."""
-
-    def __init__(self, paginas: list[discord.Embed]):
-        super().__init__(timeout=120)
-        self.paginas = paginas
-        self.indice = 0
-        self.message: discord.Message | None = None
-
-    async def _ir_para(self, interaction: discord.Interaction, novo: int):
-        self.indice = novo % len(self.paginas)
-        await interaction.response.edit_message(embed=self.paginas[self.indice], view=self)
-
-    @discord.ui.button(label="Anterior", style=discord.ButtonStyle.secondary, emoji="◀️")
-    async def anterior(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._ir_para(interaction, self.indice - 1)
-
-    @discord.ui.button(label="Próxima", style=discord.ButtonStyle.secondary, emoji="▶️")
-    async def proxima(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._ir_para(interaction, self.indice + 1)
-
-    async def on_timeout(self):
-        if self.message:
-            try:
-                await self.message.edit(view=None)
             except discord.HTTPException:
                 pass
 
@@ -764,6 +807,7 @@ class QuestCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.util = AnimeUtils(bot)
+        self.cards = CardsConclusao(bot)         # card de conclusão (cogs/utils/conclusao_utils.py)
         self._lock_verificacao = asyncio.Lock()  # uma conferência de quests por vez
 
     async def cog_load(self):
@@ -793,16 +837,31 @@ class QuestCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def _rodar_verificacao(self):
-        # lock: evita duas conferências ao mesmo tempo (evento + rede de segurança)
-        async with self._lock_verificacao:
-            await self._verificar_e_avisar()
+        pagas = await self.conferir_quests()
+        await self.anunciar_pagas(pagas)
 
-    async def _verificar_e_avisar(self):
+    async def conferir_quests(self) -> list[dict]:
+        """
+        Confere e paga as quests concluídas (com DM), mas NÃO anuncia no canal: devolve as pagas
+        para quem chamou decidir onde mostrar. O MAL Tracker usa isso para juntar a recompensa
+        ao card de "Completou"; o que não for exibido lá vai para `anunciar_pagas`.
+        """
+        # lock: evita duas conferências ao mesmo tempo (tracker + evento + rede de segurança)
+        async with self._lock_verificacao:
+            return await self._conferir()
+
+    async def selo_da_origem(self, origem: str | None) -> bytes | None:
+        """Imagem do emoji (wheel/quest/raid) que identifica a origem, para os cards.
+        O MAL Tracker chama isto ao montar o card de "Completou"."""
+        return await self.cards.selo(origem)
+
+    async def _conferir(self) -> list[dict]:
+        """Paga as quests concluídas, avisa por DM e devolve as pagas (sem anunciar no canal)."""
         try:
-            pagas, vencidas = await asyncio.to_thread(_verificar_quests)
+            pagas, vencidas, abandonadas = await asyncio.to_thread(_verificar_quests)
         except Exception as e:
             print(f"[AnimeQuest] Erro na verificação: {e}")
-            return
+            return []
         for q in pagas:
             print(f"[AnimeQuest] {q['discord_id']} completou '{q['titulo']}' (+{q['recompensa']})")
             await self.util.dm(
@@ -810,13 +869,6 @@ class QuestCog(commands.Cog):
                 f"🎉 **Quest concluída!** Você completou **{q['titulo']}** "
                 f"e ganhou **{q['recompensa']}** flingers."
             )
-            if q["origem"] == "guilda":
-                aviso = (f"🏛️ <@{q['discord_id']}> concluiu o pedido da guilda **{q['titulo']}** "
-                         f"e ganhou **{q['recompensa']}** flingers!")
-            else:
-                aviso = (f"🎉 <@{q['discord_id']}> concluiu a quest **{q['titulo']}** "
-                         f"e ganhou **{q['recompensa']}** flingers!")
-            await self.util.avisar_canal(q["guild_id"], aviso)
         for q in vencidas:
             print(f"[AnimeQuest] {q['discord_id']} perdeu o prazo de '{q['titulo']}'")
             await self.util.dm(
@@ -824,6 +876,19 @@ class QuestCog(commands.Cog):
                 f"⌛ O prazo da quest **{q['titulo']}** acabou. Você já pode aceitar outra "
                 f"quando o limite de 12h entre pedidos permitir."
             )
+        for q in abandonadas:
+            print(f"[Abandono] {q['discord_id']} dropou '{q['titulo']}' ({q['origem']}): abandonada automaticamente")
+            await self.util.dm(q["discord_id"], texto_abandono(q))
+        # a lista traz também os eventos "abandonada" (campo `evento`): o MAL Tracker usa
+        # para mostrar o emoji da origem no card de "Dropou"; anunciar_pagas ignora eles
+        return pagas + abandonadas
+
+    async def anunciar_pagas(self, pagas: list[dict]):
+        """Anuncia no canal (card próprio) as quests pagas que não foram juntadas a outro card."""
+        for q in pagas:
+            if q.get("evento", "paga") != "paga":
+                continue  # abandono não tem card de conclusão
+            await self.cards.anunciar(q, self.util.avisar_canal)
 
     # ---- Sorteio com década ----
     async def _sortear(self, ids: list[int], formato: str, min_eps: int, max_eps: int,
@@ -837,12 +902,52 @@ class QuestCog(commands.Cog):
             ids, formato, min_eps, max_eps, genero, inicio, fim, excluir=excluir, mods=mods
         )
 
+    # ---- Duo ----
+    async def convidar_duo(self, interaction: discord.Interaction, view: "QuestView", parceiro):
+        """
+        Chamado pelo modal do botão Duo (interaction = envio do modal). Valida o convidado e
+        publica o convite no canal; se ele aceitar, a oferta vira quest dos dois.
+        """
+        oferta = await asyncio.to_thread(oferta_aberta, view.quest_id)
+        if oferta is None:
+            await interaction.response.send_message(
+                "Essa quest não está mais disponível.", ephemeral=True
+            )
+            return
+
+        usuario, erro = await validar_parceiro(
+            interaction.user, parceiro, interaction.guild_id, oferta["mal_id"]
+        )
+        if erro:
+            await interaction.response.send_message(erro, ephemeral=True)
+            return
+
+        async def ao_aceitar(_):
+            info, erro = await asyncio.to_thread(
+                aceitar_duo_quest, view.quest_id, oferta["mal_id"], parceiro.id, usuario
+            )
+            if erro:
+                return erro
+            await view.finalizar_duo(parceiro, info["expira"])
+            return None
+
+        await enviar_convite(
+            interaction, parceiro, oferta["titulo"], oferta["recompensa"], oferta["prazo"],
+            ao_aceitar,
+        )
+
     # ---- Autocomplete ----
     async def _autocomplete_usuario(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        nomes = await asyncio.to_thread(_buscar_usernames, current, interaction.guild_id)
-        return [app_commands.Choice(name=n, value=n) for n in nomes]
+        """Sugere primeiro as contas vinculadas ao próprio Discord; sem vínculo, as do servidor."""
+        nomes = await asyncio.to_thread(_contas_do_discord, interaction.user.id, interaction.guild_id)
+        if not nomes:
+            nomes = await asyncio.to_thread(_buscar_usernames, current, interaction.guild_id)
+        return [
+            app_commands.Choice(name=n[:100], value=n)
+            for n in nomes if current.lower() in n.lower()
+        ][:25]
 
     async def _autocomplete_quest(
         self, interaction: discord.Interaction, current: str
@@ -854,17 +959,17 @@ class QuestCog(commands.Cog):
             if current.lower() in titulo.lower()
         ][:25]
 
-    # ---- /anime_aleatorio ----
+    # ---- /quest_anime ----
     @app_commands.command(
-        name="anime_aleatorio",
+        name="quest_anime",
         description="Receba uma quest de anime e ganhe flingers ao completá-lo (1 pedido a cada 12h)."
     )
     @app_commands.describe(
-        usuario="Seu usuário do MAL (o mesmo do /mal_entrar)",
         formato="Formato do anime",
         duracao="Quantidade de episódios (só para TV)",
         genero=f"Filtrar por gênero (+{CUSTO_FILTRO_GENERO} flingers)",
         decada=f"Filtrar pela década de estreia (+{CUSTO_FILTRO_DECADA} flingers)",
+        usuario="Conta do MAL/AniList (opcional: usa a que você vinculou no /mal_entrar)",
     )
     @app_commands.choices(
         formato=[
@@ -878,7 +983,7 @@ class QuestCog(commands.Cog):
             app_commands.Choice(name="One cour (1–15 eps)",           value="one_cour"),
             app_commands.Choice(name="Two cour (16–30 eps)",          value="two_cour"),
             app_commands.Choice(name="Anime longo (31–50 eps)",       value="longo"),
-            app_commands.Choice(name="Muito longo (mais de 100 eps)", value="muito_longo"),
+            app_commands.Choice(name="Muito longo (mais de 50 eps)", value="muito_longo"),
         ],
         genero=[app_commands.Choice(name=rotulo, value=valor) for rotulo, valor in GENEROS.items()],
         decada=[app_commands.Choice(name=rotulo, value=chave) for chave, (rotulo, _, _) in DECADAS.items()],
@@ -886,14 +991,14 @@ class QuestCog(commands.Cog):
     @app_commands.autocomplete(usuario=_autocomplete_usuario)
     @app_commands.guild_only()
     @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
-    async def anime_aleatorio(
+    async def quest_anime(
         self,
         interaction: discord.Interaction,
-        usuario: str,
         formato: app_commands.Choice[str],
         duracao: app_commands.Choice[str] | None = None,
         genero: app_commands.Choice[str] | None = None,
         decada: app_commands.Choice[str] | None = None,
+        usuario: str | None = None,
     ):
         discord_id = interaction.user.id
         guild_id = interaction.guild_id
@@ -939,6 +1044,12 @@ class QuestCog(commands.Cog):
             )
             return
 
+        # conta do MAL/AniList: a vinculada ao Discord, ou a informada (se for sua ou sem dono)
+        usuario, erro = await asyncio.to_thread(_resolver_conta, discord_id, guild_id, usuario)
+        if erro:
+            await interaction.response.send_message(erro, ephemeral=True)
+            return
+
         if not await asyncio.to_thread(_mal_registrado_no_servidor, usuario, guild_id):
             await interaction.response.send_message(
                 f"❌ **{usuario}** não está registrado neste servidor. Use o `/mal_entrar`.",
@@ -970,6 +1081,9 @@ class QuestCog(commands.Cog):
         # modificadores vigentes (gênero da semana + década sazonal do servidor)
         mods = await asyncio.to_thread(obter_modificadores, guild_id)
 
+        # animes que o usuário já tem em quest aceita (qualquer origem): não podem ser sorteados
+        ativos = await asyncio.to_thread(_mal_ids_ativos, discord_id, guild_id)
+
         try:
             if formato.value == "TV":
                 min_eps, max_eps = DURACOES[duracao.value]
@@ -979,6 +1093,7 @@ class QuestCog(commands.Cog):
                 ids, formato.value, min_eps, max_eps,
                 genero.value if genero else None,
                 decada.value if decada else None,
+                excluir=ativos,
                 mods=mods,
             )
         except Exception as e:
@@ -1034,15 +1149,16 @@ class QuestCog(commands.Cog):
             "filtros": filtros,
             "custo_filtros": custo,
             "mods": mods,
-            "oferecidos": [anime["idMal"]],
+            # já em quest ativa + o anime desta oferta: o reroll não repete nenhum deles
+            "oferecidos": ativos + [anime["idMal"]],
         }
         view = QuestView(self, quest_id, discord_id, guild_id, dados, ctx)
         view.message = await interaction.followup.send(
             view=view, wait=True, **_anexos(BANNER_QUEST, dados)
         )
 
-    @anime_aleatorio.error
-    async def anime_aleatorio_error(
+    @quest_anime.error
+    async def quest_anime_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ):
         if isinstance(error, app_commands.CommandOnCooldown):
@@ -1052,47 +1168,6 @@ class QuestCog(commands.Cog):
             )
         else:
             raise error
-
-    # ---- /anime_quests ----
-    @app_commands.command(
-        name="anime_quests",
-        description="Mostra suas quests de anime ativas e quando poderá pedir outra."
-    )
-    @app_commands.guild_only()
-    async def anime_quests(self, interaction: discord.Interaction):
-        ativas = await asyncio.to_thread(_quests_ativas, interaction.user.id, interaction.guild_id)
-        restante = await asyncio.to_thread(_segundos_ate_liberar, interaction.user.id, interaction.guild_id)
-        limite = await asyncio.to_thread(_max_quests, interaction.user.id, interaction.guild_id)
-
-        def _bloco(titulo: str, mal_id: int, recompensa: int, expira_em: str | None,
-                   prefixo: str = "") -> str:
-            titulo = titulo.replace("[", "(").replace("]", ")")
-            valor = f"{recompensa:,}".replace(",", ".")
-            detalhes = f"{prefixo}{valor} flingers"
-            if expira_em:
-                detalhes += f" • vence <t:{int(datetime.fromisoformat(expira_em).timestamp())}:R>"
-            return f"[{titulo}](https://myanimelist.net/anime/{mal_id})\n{detalhes}"
-
-        blocos = []
-        for _, titulo, mal_id, recompensa, expira_em, origem in ativas:
-            prefixo = "Pedido da guilda • " if origem == "guilda" else ""
-            blocos.append(_bloco(titulo, mal_id, recompensa, expira_em, prefixo))
-
-        # raids em andamento (não contam nas vagas de quest)
-        raids = await asyncio.to_thread(_raids_ativas, interaction.user.id, interaction.guild_id)
-        for titulo, mal_id, recompensa, expira_em in raids:
-            blocos.append(_bloco(titulo, mal_id, recompensa, expira_em, "Raid • "))
-
-        cabecalho = f"{len(ativas)}/{limite} quests ativas." if ativas else "Nenhuma quest ativa."
-        descricao = cabecalho + ("\n\n" + "\n\n".join(blocos) if blocos else "")
-
-        if restante > 0:
-            descricao += f"\n\n**Próximo pedido**\n<t:{int(time.time()) + restante}:R>"
-
-        embed = discord.Embed(title="Suas quests de anime", description=descricao, color=COR_EMBED)
-        if restante <= 0:
-            embed.set_footer(text="Você já pode pedir uma nova quest com /anime_aleatorio.")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     # ---- /anime_abandonar ----
     @app_commands.command(
@@ -1143,28 +1218,10 @@ class QuestCog(commands.Cog):
         if restante > 0:
             extra = f"Você poderá pedir outra <t:{int(time.time()) + restante}:R>."
         else:
-            extra = "Você já pode pedir outra com `/anime_aleatorio`."
+            extra = "Você já pode pedir outra com `/quest_anime`."
         await interaction.response.send_message(
             f"🏳️ Quest **{titulo}** abandonada. {extra}", ephemeral=True
         )
-
-    # ---- /anime_mural ----
-    @app_commands.command(
-        name="anime_mural",
-        description="Mostra as quests de anime ativas de todos neste servidor."
-    )
-    @app_commands.guild_only()
-    async def anime_mural(self, interaction: discord.Interaction):
-        rows = await asyncio.to_thread(_quests_do_servidor, interaction.guild_id)
-        paginas = _paginas_mural(rows)
-
-        if len(paginas) == 1:
-            await interaction.response.send_message(embed=paginas[0])
-            return
-
-        view = MuralView(paginas)
-        await interaction.response.send_message(embed=paginas[0], view=view)
-        view.message = await interaction.original_response()
 
 
 async def setup(bot: commands.Bot):

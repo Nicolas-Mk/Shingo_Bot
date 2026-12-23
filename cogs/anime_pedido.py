@@ -4,7 +4,11 @@ pessoa do servidor pode aceitar (primeiro a clicar leva). Aceitar cria uma quest
 origem 'guilda' em anime_quests; a conferência/pagamento dela é feita pelo anime_quest.py.
 
 O card do pedido usa Discord Components V2 (discord.py 2.6+): banner no topo, informações
-em texto com a capa à direita e o botão de aceitar dentro do próprio card.
+em texto com a capa à direita e os botões de aceitar / duo dentro do próprio card.
+
+Duo: o botão 🤝 abre um modal para escolher outra pessoa; ela recebe um convite (Sim/Não) no
+canal e, se aceitar, as duas ficam com o pedido (duas quests 'guilda'). A lógica compartilhada
+fica em cogs/utils/duo_utils.py.
 """
 import asyncio
 import random
@@ -37,6 +41,12 @@ from cogs.utils.anime_utils import (
     _usuario_registrado,
     _view_estatica,
 )
+from cogs.utils.duo_utils import (
+    SeletorDuoModal,
+    aceitar_duo_pedido,
+    enviar_convite,
+    validar_parceiro,
+)
 from cogs.utils.modificadores import obter_modificadores
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
@@ -54,8 +64,9 @@ PEDIDO_RETRY_MIN = 30          # se não achar anime/publicar, tenta de novo em 
 INTERVALO_PEDIDOS_MIN = 5      # de quanto em quanto tempo o loop vê se algum servidor está na hora
 MULT_PEDIDO_GUILDA = 1.0       # multiplicador extra da recompensa (1.0 = igual às quests normais)
 
-# custom_id do botão (fixo, para a view persistente funcionar depois de reiniciar o bot)
+# custom_id dos botões (fixos, para a view persistente funcionar depois de reiniciar o bot)
 CUSTOM_ID_ACEITAR = "anime_pedido:aceitar"
+CUSTOM_ID_DUO = "anime_pedido:duo"
 
 # Quantos pedidos recentes ficam com o card completo em memória (capa, nota, gêneros...) para
 # reconstruir a mensagem quando alguém aceita/expira. Se o bot reiniciar, o card é refeito só
@@ -269,12 +280,13 @@ def _aceitar_pedido_db(message_id: int, discord_id: int, guild_id: int,
 # -------------------------------- VIEWS --------------------------------
 class PedidoGuildaView(discord.ui.LayoutView):
     """
-    Card do pedido da guilda (Components V2) com o botão de aceitar. É PERSISTENTE
+    Card do pedido da guilda (Components V2) com os botões de aceitar e de duo. É PERSISTENTE
     (timeout=None + custom_id fixo), então continua funcionando depois que o bot reinicia:
-      - sem `dados`: só o botão, usado como "molde" registrado em cog_load com bot.add_view
+      - sem `dados`: só os botões, usado como "molde" registrado em cog_load com bot.add_view
         (é ele que atende os cliques nas mensagens antigas após um reinício);
       - com `dados`: o card completo, enviado em cada pedido novo.
     O pedido é identificado pelo id da mensagem em que o botão foi clicado.
+    Mensagens antigas, postadas só com o botão de aceitar, continuam funcionando.
     """
 
     def __init__(self, cog: "PedidoGuildaCog", dados: dict | None = None):
@@ -286,7 +298,12 @@ class PedidoGuildaView(discord.ui.LayoutView):
             emoji="🏛️", custom_id=CUSTOM_ID_ACEITAR,
         )
         botao.callback = self._aceitar
-        acoes = discord.ui.ActionRow(botao)
+        duo = discord.ui.Button(
+            label="Duo", style=discord.ButtonStyle.primary,
+            emoji="🤝", custom_id=CUSTOM_ID_DUO,
+        )
+        duo.callback = self._duo
+        acoes = discord.ui.ActionRow(botao, duo)
 
         if dados is None:
             self.add_item(acoes)
@@ -301,6 +318,9 @@ class PedidoGuildaView(discord.ui.LayoutView):
 
     async def _aceitar(self, interaction: discord.Interaction):
         await self.cog._clicou_pedido(interaction)
+
+    async def _duo(self, interaction: discord.Interaction):
+        await self.cog._clicou_duo_pedido(interaction)
 
 
 class UsuarioMalModal(discord.ui.Modal, title="Aceitar pedido da guilda"):
@@ -546,6 +566,102 @@ class PedidoGuildaCog(commands.Cog):
             f"✅ Pedido aceito! **{info['titulo']}** vale **{info['recompensa']}** flingers. "
             f"Marque como Completed no MAL até {_fmt_data(info['expira'])}."
         )
+
+    # ---- Duo ----
+    async def _clicou_duo_pedido(self, interaction: discord.Interaction):
+        """
+        Clique no botão Duo: confere quem clicou (registro, MAL vinculado, pedido aberto, anime
+        ainda não visto) e abre o dialog para escolher o parceiro. A conta do MAL precisa estar
+        vinculada (/mal_entrar), porque abrir um modal de usuário do MAL junto não cabe aqui.
+        """
+        guild_id = interaction.guild_id
+        host = interaction.user
+        message = interaction.message
+
+        async def erro(texto: str):
+            await interaction.response.send_message(texto, ephemeral=True)
+
+        username = await asyncio.to_thread(_mal_do_discord, host.id, guild_id)
+        if not username:
+            await erro("⚠️ Para fazer duo você precisa ter a conta do MAL vinculada (`/mal_entrar`).")
+            return
+        if not await asyncio.to_thread(_usuario_registrado, host.id, guild_id):
+            await erro("⚠️ Você precisa estar registrado neste servidor. Use `/registrar`.")
+            return
+
+        mal_id = await asyncio.to_thread(_pedido_aberto, message.id)
+        if mal_id is None:
+            await erro("⌛ Esse pedido já foi aceito por alguém ou expirou.")
+            return
+
+        ids, total_lista, _ = await asyncio.to_thread(_ids_vistos, username)
+        if total_lista == 0:
+            await erro(f"❌ Não encontrei a lista de **{username}** no banco.")
+            return
+        if mal_id in ids:
+            await erro(
+                "📺 Esse anime já está na sua lista do MAL (fora do plan to watch), "
+                "então não vale como pedido."
+            )
+            return
+
+        async def escolheu(inter: discord.Interaction, parceiro):
+            await self._convidar_duo_pedido(inter, message, host, username, parceiro, mal_id)
+
+        await interaction.response.send_modal(SeletorDuoModal(escolheu))
+
+    async def _convidar_duo_pedido(self, interaction: discord.Interaction,
+                                   message: discord.Message, host, host_user: str,
+                                   parceiro, mal_id: int):
+        """Valida o convidado e publica o convite; no "Sim", as duas quests nascem juntas."""
+        guild_id = interaction.guild_id
+        usuario, erro = await validar_parceiro(host, parceiro, guild_id, mal_id)
+        if erro:
+            await interaction.response.send_message(erro, ephemeral=True)
+            return
+
+        lite = await asyncio.to_thread(_pedido_lite, message.id)
+        if lite is None or await asyncio.to_thread(_pedido_aberto, message.id) is None:
+            await interaction.response.send_message(
+                "⌛ Esse pedido já foi aceito por alguém ou expirou.", ephemeral=True
+            )
+            return
+
+        async def ao_aceitar(_):
+            info, erro = await asyncio.to_thread(
+                aceitar_duo_pedido, message.id, guild_id, host.id, host_user,
+                parceiro.id, usuario,
+            )
+            if erro:
+                return erro
+            await self._card_pedido_aceito_duo(message, info, host, parceiro)
+            return None
+
+        await enviar_convite(
+            interaction, parceiro, lite["titulo"], lite["recompensa"], lite["prazo"], ao_aceitar
+        )
+
+    async def _card_pedido_aceito_duo(self, message: discord.Message, info: dict, host, parceiro):
+        """Atualiza o card do pedido para o estado 'aceito' mostrando a dupla (sem botões)."""
+        try:
+            dados = self._cache_pedidos.pop(message.id, None) or _dados_card_lite(
+                info["titulo"], info["mal_id"], info["formato"], info["minutos"],
+                info["recompensa"], info["prazo"],
+            )
+            view = _view_estatica(
+                dados,
+                banner=BANNER_PEDIDO,
+                cor=COR_PEDIDO_ACEITO,
+                rodape=f"Pedido aceito em duo • prazo até {_fmt_data(info['expira'])}",
+                extras=[f"**Aceito por:** {host.mention} e {parceiro.mention}"],
+            )
+            await message.edit(
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+                **_anexos(BANNER_PEDIDO, dados, edicao=True),
+            )
+        except discord.HTTPException:
+            pass
 
     # ---- /anime_pedido_agora (admin, útil para testar) ----
     @app_commands.command(

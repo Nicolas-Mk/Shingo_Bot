@@ -41,6 +41,7 @@ MODULOS_VALIDOS = {
     "raid":          "Raid mensal de anime",
     "pedido_manga":  "Pedidos da guilda de mangá (a cada 4~6h)",
     "raid_manga":    "Raid mensal de mangá",
+    "utility":       "Utilidades (links do X, cumprimentos, /clima, /anonimo, /lupagom...)",
 }
 
 

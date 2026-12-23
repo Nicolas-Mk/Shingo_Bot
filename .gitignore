@@ -59,3 +59,11 @@ scripts/checar_lista_usuario.py
 scripts/mandar_mensagem.py
 scripts/simular_fiscalizacao.py
 scripts/popular_duracao_episodios.py
+cogs/utils/__pycache__/anime_utils.cpython-313.pyc
+cogs/utils/__pycache__/conclusao_utils.cpython-313.pyc
+cogs/utils/__pycache__/duo_utils.cpython-313.pyc
+cogs/utils/__pycache__/filtros_utils.cpython-313.pyc
+cogs/utils/__pycache__/manga_utils.cpython-313.pyc
+cogs/utils/__pycache__/modificadores.cpython-313.pyc
+utils/__pycache__/ranking_view.cpython-313.pyc
+utils/__pycache__/ui_v2.cpython-313.pyc

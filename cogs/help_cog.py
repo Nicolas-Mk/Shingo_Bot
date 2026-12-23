@@ -24,9 +24,11 @@ from discord import app_commands
 #               a tag [Admin] já vem embutida na própria descrição)
 #
 # Ao criar um comando novo, basta adicionar o nome na categoria certa aqui.
+# Nomes que não existem na árvore são ignorados sem erro.
 #
 # Limites do Discord a ter em mente: um embed aceita no máximo 25 campos (um por
-# comando) e o menu de categorias no máximo 25 opções.
+# comando), o menu de categorias no máximo 25 opções e uma mensagem Components V2
+# no máximo 4000 caracteres de texto no total.
 
 HELP_CATEGORIAS: dict[str, dict] = {
     "economia": {
@@ -55,6 +57,8 @@ HELP_CATEGORIAS: dict[str, dict] = {
             "um item para ver os detalhes e comprar, e use os botões para voltar.\n\n"
             "• Itens comprados vão para o `/inventario` e são consumidos com `/usar_item`.\n"
             "• Nos comandos de item, o autocomplete mostra o caminho da categoria de cada um.\n"
+            "• O **Slot extra de quest** da loja aumenta em 1 o limite de quests ativas "
+            "(vale para anime e mangá).\n"
             "• **Admins:** monte a estrutura com `/categoria_criar` (sem `pai` = raiz da "
             "loja), crie itens com `/adicionar_item` escolhendo a `categoria`, e use "
             "`/loja_arvore` para ver tudo de uma vez, com os IDs. Categorias e itens "
@@ -81,7 +85,7 @@ HELP_CATEGORIAS: dict[str, dict] = {
     "jogos": {
         "emoji": "🎲",
         "titulo": "Jogos",
-        "resumo": "Blackjack apostando flingers.",
+        "resumo": "Blackjack e jankenpon apostando flingers.",
         "nota": None,
         "comandos": ["blackjack", "jankenpon", "pedra", "papel", "tesoura"],
     },
@@ -94,7 +98,10 @@ HELP_CATEGORIAS: dict[str, dict] = {
             "`/mal_entrar` e posta relatórios automáticos de atualizações "
             "no canal configurado, além de um resumo mensal todo dia 1º. "
             "Os estúdios dos animes novos também são buscados sozinhos "
-            "na API do MAL, para alimentar o ranking de estúdios."
+            "na API do MAL, para alimentar o ranking de estúdios.\n\n"
+            "Ao entrar, a conta do MAL/AniList fica **vinculada ao seu Discord**. "
+            "Se você estiver cadastrando a conta de outra pessoa, mencione-a no "
+            "campo `usuario`; se deixar vazio, a conta é sua."
         ),
         "comandos": [
             "mal_entrar", "mal_sair", "mal_lista", "mal_avatar",
@@ -108,26 +115,55 @@ HELP_CATEGORIAS: dict[str, dict] = {
     },
     "quests": {
         "emoji": "📜",
-        "titulo": "Quests de Anime",
-        "resumo": "Anime sorteado que rende flingers, pedidos da guilda e mural de quests.",
+        "titulo": "Quests de Anime e Mangá",
+        "resumo": "Anime/mangá sorteado que rende flingers, pedidos da guilda e mural.",
         "nota": (
-            "Peça uma quest com `/anime_aleatorio`: o bot sorteia um anime que você ainda "
-            "não viu, e você ganha flingers ao marcá-lo como Completed no MAL dentro do "
-            "prazo. Para participar é preciso estar registrado (`/registrar`) e ter o "
+            "Peça uma quest com `/quest_anime` ou `/quest_manga`: o bot sorteia um título "
+            "que você ainda não consumiu, e você ganha flingers ao marcá-lo como Completed "
+            "no MAL dentro do prazo. É preciso estar registrado (`/registrar`) e ter o "
             "usuário do MAL cadastrado (`/mal_entrar`).\n\n"
-            "• Animes de nota baixa pagam um bônus (cata-lixo), e a recompensa sobe a cada "
-            "quest recusada no servidor, até alguém aceitar uma.\n"
-            "• Gênero e década são filtros opcionais e pagos. Na oferta há um botão de "
-            "reroll e, durante a espera entre pedidos, um botão para pular a espera — "
-            "tudo isso custa flingers, e o valor aparece na hora.\n"
+            "• **Anime e mangá são independentes:** cada um tem seu próprio limite de "
+            "quests ativas e seu próprio cooldown de 12h entre pedidos.\n"
+            "• Títulos de nota baixa pagam um bônus (cata-lixo), e a recompensa sobe a "
+            "cada quest recusada no servidor, até alguém aceitar uma.\n"
+            "• Gênero e década são filtros opcionais (100 flingers cada). Na oferta há um "
+            "botão de reroll (200, 300 e 400) e, durante a espera entre pedidos, um botão "
+            "para pular a espera (500). Os valores aparecem na hora.\n"
             "• De tempos em tempos o bot posta um **pedido da guilda** no canal do MAL "
             "Tracker (`/config_canal`): qualquer pessoa pode aceitar, e quem clicar "
-            "primeiro leva. O aviso de quest concluída também sai nesse canal."
+            "primeiro leva. Aceitar um pedido da guilda não inicia o cooldown. O aviso de "
+            "quest concluída também sai nesse canal.\n"
+            "• Use `/quest_lista` para ver as suas quests e `/quest_mural` para ver as "
+            "quests ativas de todo o servidor."
         ),
         "comandos": [
-            "anime_aleatorio", "anime_quests", "anime_abandonar", "anime_mural",
-            "anime_pedido_agora",
+            "quest_anime", "quest_manga",
+            "anime_abandonar", "manga_abandonar",
+            "quest_lista", "quest_mural",
+            "anime_pedido_agora", "manga_pedido_agora",
         ],
+    },
+    "roleta": {
+        "emoji": "🎰",
+        "titulo": "Roleta de Animes",
+        "resumo": "Indique animes para outras pessoas e ganhe flingers ao completar.",
+        "nota": (
+            "Use `/adicionar_roleta` para indicar um anime a alguém do servidor. "
+            "Procure pelo nome e escolha na lista; se não aparecer, informe o **ID do "
+            "MyAnimeList** (o número na URL: `myanimelist.net/anime/`**`ID`**).\n\n"
+            "• Quem recebe a indicação precisa estar registrado (`/registrar`) e ter a "
+            "conta vinculada com `/mal_entrar`.\n"
+            "• A indicação vira uma quest particular: ao marcar o anime como Completed no "
+            "MAL dentro do prazo, a pessoa ganha flingers na próxima verificação do bot, "
+            "com a mesma fórmula das quests.\n"
+            "• A roleta **não ocupa vaga** de quest ativa e **não inicia cooldown**. "
+            "Cada pessoa pode ter até 3 indicações pendentes, que saem pelo prazo "
+            "(não aparecem no `/anime_abandonar`).\n"
+            "• Só vale para animes já finalizados que a pessoa ainda não completou.\n"
+            "• Use `/mural_roleta` para ver as indicações do servidor e o progresso de "
+            "cada pessoa (assistindo, completou, nota...)."
+        ),
+        "comandos": ["adicionar_roleta", "mural_roleta"],
     },
     "utilidades": {
         "emoji": "🛠️",
@@ -187,7 +223,7 @@ def _texto_visao_geral() -> str:
         "Resumo das funcionalidades. Escolha uma categoria no menu abaixo.",
         "",
         "**Moeda do servidor:** flingers 💵 — ganhos trabalhando, "
-        "respondendo desafios de digitação ou roubando de outros membros.",
+        "respondendo desafios de digitação, completando quests ou roubando de outros membros.",
         "",
     ]
     for dados in HELP_CATEGORIAS.values():
@@ -196,7 +232,7 @@ def _texto_visao_geral() -> str:
         "",
         "-# Comandos marcados [Admin] exigem permissão de administrador.",
     ])
-    return "\\n".join(linhas)
+    return "\n".join(linhas)
 
 
 def _texto_categoria(bot: commands.Bot, categoria: str) -> str:

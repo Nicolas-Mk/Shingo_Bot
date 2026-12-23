@@ -61,7 +61,7 @@ INTERVALO_FALLBACK_MIN = 180
 # Quantas quests aceitas (em andamento) cada usuário pode ter ao mesmo tempo por servidor.
 # Vale para quests pessoais e pedidos da guilda juntos. A raid mensal NÃO conta aqui.
 # Quem compra o item "Slot extra de quest" na loja ganha +1 (ver _max_quests / _max_quests_manga).
-MAX_QUESTS_ATIVAS = 2
+MAX_QUESTS_ATIVAS = 3
 
 # Bônus "cata-lixo": abaixo da nota de corte, +0.05x por ponto (0.1 na escala de 10).
 # Ex.: nota 55 -> 1 + (65 - 55) * 0.05 = 1.5x
@@ -71,7 +71,7 @@ BONUS_POR_PONTO = 0.05
 # Cada quest recusada aumenta a recompensa da próxima oferta do servidor (composto)
 # até alguém aceitar uma quest; aí o contador zera (tabela anime_quest_recusas).
 # (Pedidos da guilda não mexem nesse contador e não usam esse multiplicador.)
-AUMENTO_POR_RECUSA = 1.01
+AUMENTO_POR_RECUSA = 1.02
 
 # Bônus "mar de lama": título com mais de PALAVRAS_TITULO_LONGO palavras E gênero Fantasy
 # E tag Isekai = multiplicador fixo. Não é afetado por recusas; multiplica com o cata-lixo.
@@ -86,7 +86,7 @@ TAG_RANK_MIN = 50                   # relevância mínima da tag no AniList (0-1
 # com o anime em plan_to_watch aumenta o peso dele em +4% (peso = 1 + 0.04 * contagem).
 # O peso só age DENTRO da página de 50 candidatos que foi sorteada.
 # Coloque 0 para desligar (volta ao sorteio uniforme).
-PESO_POR_PLAN = 0.04
+PESO_POR_PLAN = 0.1
 
 # Canal onde o aviso de quest concluída, os pedidos da guilda e a raid são postados
 # (mesmo do /config_canal "MAL Tracker").
@@ -106,7 +106,7 @@ DURACOES = {
     "one_cour":    (1, 15),
     "two_cour":    (16, 30),
     "longo":       (31, 50),
-    "muito_longo": (101, 100000),
+    "muito_longo": (51, 100000),
 }
 
 POR_PAGINA = 50               # candidatos por requisição ao AniList (máx. do AniList)
@@ -115,6 +115,14 @@ MAX_CONSULTAS = 8             # nº máx. de requisições ao AniList por faixa 
 
 # Relações que exigem que o anime relacionado já tenha sido visto.
 RELACOES_EXIGIDAS = {"PREQUEL", "PARENT"}
+
+# Formatos em que o sorteio dá prioridade a títulos "únicos" (sem ligação com outros animes).
+# OVAs costumam ser side story/extra de série de TV; esses só saem se não houver nenhum único.
+# Para estender a SPECIAL, basta incluir "SPECIAL" aqui.
+FORMATOS_PRIORIDADE_UNICOS = {"OVA"}
+
+# Relações com outros ANIMES toleradas num título "único" (versão alternativa e "outros").
+RELACOES_TOLERADAS_UNICO = {"ALTERNATIVE", "OTHER"}
 
 # plan_to_watch fora da equação: pode ser recomendado
 STATUS_IGNORADOS = {"plan_to_watch"}
@@ -126,10 +134,10 @@ STATUS_IGNORADOS = {"plan_to_watch"}
 REGISTRO_TABELA = "mal_usuarios"
 REGISTRO_COL_USERNAME = "username"
 REGISTRO_COL_GUILD = "guild_id"
-# Opcional: coluna da REGISTRO_TABELA com o id do Discord de quem registrou o usuário do MAL.
-# Se preenchida, quem aceita um pedido da guilda/raid não precisa digitar o usuário do MAL
-# (o bot descobre sozinho). Com None, o botão abre um formulário pedindo o usuário.
-REGISTRO_COL_DISCORD = None
+# Coluna da REGISTRO_TABELA com o id do Discord dono da conta do MAL (preenchida pelo
+# /mal_entrar). Com ela, as quests pessoais, os pedidos da guilda e a raid descobrem a conta
+# sozinhos, sem pedir o usuário do MAL. Com None, o bot volta a pedir o usuário.
+REGISTRO_COL_DISCORD = "discord"
 
 # `pageInfo.total` e `lastPage` do AniList NÃO são precisos (ver docs.anilist.co, seção
 # "PageInfo Degradation"), então a query só pede `hasNextPage`.
@@ -188,6 +196,7 @@ query ($ids: [Int], $format: MediaFormat, $minEp: Int, $maxEp: Int, $minPop: Int
 #   - anime_pedidos_guilda e anime_pedido_agenda (V010)
 #   - anime_raids e anime_raid_participantes (V011)
 #   - modificadores_sazonais (V014)
+#   - mal_usuarios.discord (V011 da série do MAL Tracker)
 #
 # status da quest: oferecida -> aceita -> completa | vencida | abandonada
 #                            -> recusada | expirada (oferta sem resposta)
@@ -300,6 +309,62 @@ def _mal_do_discord(discord_id: int, guild_id: int) -> str | None:
         ).fetchone()
     conn.close()
     return row[0] if row else None
+
+
+def _contas_do_discord(discord_id: int, guild_id: int) -> list[str]:
+    """Todas as contas do MAL/AniList vinculadas a este Discord no servidor."""
+    if not (REGISTRO_TABELA and REGISTRO_COL_DISCORD):
+        return []
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            f"SELECT {REGISTRO_COL_USERNAME} FROM {REGISTRO_TABELA} "
+            f"WHERE {REGISTRO_COL_GUILD} = ? AND {REGISTRO_COL_DISCORD} = ? ORDER BY rowid",
+            (guild_id, discord_id),
+        ).fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def _dono_da_conta(username: str, guild_id: int) -> tuple[str, int | None] | None:
+    """(username como está no banco, discord_id ou None) ou None se não estiver cadastrada."""
+    if not (REGISTRO_TABELA and REGISTRO_COL_DISCORD):
+        return None
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            f"SELECT {REGISTRO_COL_USERNAME}, {REGISTRO_COL_DISCORD} FROM {REGISTRO_TABELA} "
+            f"WHERE {REGISTRO_COL_GUILD} = ? AND {REGISTRO_COL_USERNAME} = ? COLLATE NOCASE",
+            (guild_id, username),
+        ).fetchone()
+    conn.close()
+    return (row[0], row[1]) if row else None
+
+
+def _resolver_conta(discord_id: int, guild_id: int,
+                    informado: str | None) -> tuple[str | None, str | None]:
+    """
+    Decide qual conta do MAL/AniList usar numa quest. Retorna (username, None) ou
+    (None, mensagem_de_erro). Bloqueante: use asyncio.to_thread.
+      - sem `informado`: usa a conta vinculada ao Discord (com mais de uma, pede para escolher);
+      - com `informado`: só aceita conta sem dono ou que seja da própria pessoa.
+    """
+    if informado:
+        informado = informado.strip()
+        achada = _dono_da_conta(informado, guild_id)
+        if achada is None:
+            return informado, None   # a checagem de registro do comando responde
+        username, dono = achada
+        if dono is not None and dono != discord_id:
+            return None, f"❌ A conta **{username}** está vinculada a outra pessoa."
+        return username, None
+
+    contas = _contas_do_discord(discord_id, guild_id)
+    if not contas:
+        return None, ("⚠️ Você não tem conta do MAL/AniList vinculada. "
+                      "Use o `/mal_entrar` (ou peça a um admin para vincular a sua).")
+    if len(contas) > 1:
+        lista = ", ".join(f"**{c}**" for c in contas)
+        return None, f"Você tem mais de uma conta vinculada ({lista}). Escolha uma no campo `usuario`."
+    return contas[0], None
 
 
 def _ids_vistos(username: str) -> tuple[list[int], int, str | None]:
@@ -884,6 +949,22 @@ class AnimeUtils:
                 return True
         return False
 
+    @staticmethod
+    def eh_unico(anime: dict) -> bool:
+        """
+        True se o anime não tem relação com nenhum outro ANIME, exceto as de
+        RELACOES_TOLERADAS_UNICO (versão alternativa, "outros"). Relações com mangá/novel
+        (adaptação/fonte) não contam, pois só nós do tipo ANIME são avaliados.
+        """
+        edges = (anime.get("relations") or {}).get("edges") or []
+        for edge in edges:
+            node = edge.get("node") or {}
+            if node.get("type") != "ANIME":
+                continue
+            if edge.get("relationType") not in RELACOES_TOLERADAS_UNICO:
+                return False
+        return True
+
     async def sortear(self, ids: list[int], formato: str, min_eps: int, max_eps: int,
                       genero: str | None = None, inicio_data: int | None = None,
                       fim_data: int | None = None, excluir: list[int] | None = None,
@@ -896,6 +977,8 @@ class AnimeUtils:
         como "vistos" na checagem de prequel (rejeitar um anime não é ter assistido).
         `mods` são os modificadores semanal/sazonal (cogs/utils/modificadores.py): aumentam o
         peso dos títulos que cumprem o gênero da semana / a década sazonal. None = sem eles.
+        Nos formatos de FORMATOS_PRIORIDADE_UNICOS (OVA), a 1ª passada só aceita títulos
+        únicos; se não houver nenhum, a 2ª passada aceita qualquer um.
         """
         vistos = set(ids)
         base = {
@@ -913,12 +996,18 @@ class AnimeUtils:
         if fim_data is not None:
             base["startMax"] = fim_data
 
-        # 1º com o piso de popularidade; se não render nenhum anime VÁLIDO, sem o piso.
-        # dict.fromkeys tira o duplicado quando o piso do formato já é 0.
-        for piso in dict.fromkeys((POPULARIDADE_MIN.get(formato, 0), 0)):
-            anime = await self._sortear_com_piso(base, piso, vistos, formato, min_eps, max_eps, mods)
-            if anime:
-                return anime
+        # Em OVA: 1º só títulos únicos (com piso e depois sem piso); se não achar nenhum,
+        # repete tudo aceitando qualquer um.
+        passadas = (True, False) if formato in FORMATOS_PRIORIDADE_UNICOS else (False,)
+        for somente_unicos in passadas:
+            # 1º com o piso de popularidade; se não render nenhum anime VÁLIDO, sem o piso.
+            # dict.fromkeys tira o duplicado quando o piso do formato já é 0.
+            for piso in dict.fromkeys((POPULARIDADE_MIN.get(formato, 0), 0)):
+                anime = await self._sortear_com_piso(
+                    base, piso, vistos, formato, min_eps, max_eps, mods, somente_unicos
+                )
+                if anime:
+                    return anime
         return None
 
     async def _contagem_plan(self, media: list[dict]) -> dict[int, int]:
@@ -929,11 +1018,13 @@ class AnimeUtils:
         return await asyncio.to_thread(_contar_plan, ids, self.TIPO_PLAN, self.STATUS_PLAN)
 
     def _escolher(self, media: list[dict], vistos: set[int], descartes: dict,
-                  contagem: dict[int, int] | None = None, mods=None):
+                  contagem: dict[int, int] | None = None, mods=None,
+                  somente_unicos: bool = False):
         """
         Primeiro anime válido da lista ou None. A ordem é aleatória PONDERADA: quanto mais
         gente com o anime em plan_to_watch (`contagem`) e quanto mais modificadores ele
         cumprir (`mods`), maior a chance de ele vir primeiro.
+        Com `somente_unicos`, descarta animes ligados a outros animes (ver eh_unico).
         """
         for anime in _ordem_ponderada(media, contagem or {}, mods):
             # sem idMal não dá pra checar se já viu
@@ -944,6 +1035,9 @@ class AnimeUtils:
             if not anime.get("duration") or not anime.get("episodes"):
                 descartes["sem_duracao"] += 1
                 continue
+            if somente_unicos and not self.eh_unico(anime):
+                descartes["nao_unico"] += 1
+                continue
             if self.prequel_pendente(anime, vistos):
                 descartes["prequel_nao_visto"] += 1
                 continue
@@ -951,13 +1045,14 @@ class AnimeUtils:
         return None
 
     async def _sortear_com_piso(self, base: dict, piso: int, vistos: set[int],
-                                formato: str, min_eps: int, max_eps: int, mods=None):
+                                formato: str, min_eps: int, max_eps: int, mods=None,
+                                somente_unicos: bool = False):
         """
         Sorteia um anime válido numa faixa de popularidade SEM confiar no total do AniList
         (que não é preciso): descobre o fim real das páginas pelas próprias respostas.
         """
         vars_ = {**base, "minPop": piso}
-        descartes = {"sem_idMal": 0, "sem_duracao": 0, "prequel_nao_visto": 0}
+        descartes = {"sem_idMal": 0, "sem_duracao": 0, "prequel_nao_visto": 0, "nao_unico": 0}
         cache: dict[int, list[dict]] = {}   # página -> candidatos já baixados
         anime_escolhido = None
         consultas = 0
@@ -966,8 +1061,8 @@ class AnimeUtils:
 
         def log(resultado: str):
             print(f"[AnimeQuest] {formato} {min_eps}-{max_eps} eps, popularidade>{piso}{filtros_log}, "
-                  f"{len(vistos)} excluídos -> {consultas} consulta(s), fim real <= página {limite}, "
-                  f"{resultado}, descartes: {descartes}")
+                  f"únicos={somente_unicos}, {len(vistos)} excluídos -> {consultas} consulta(s), "
+                  f"fim real <= página {limite}, {resultado}, descartes: {descartes}")
 
         # 1ª consulta: página 1. Vazia = nenhum candidato nesta faixa; sem próxima = página única.
         resp = await self.consulta({**vars_, "page": 1})
@@ -1004,7 +1099,7 @@ class AnimeUtils:
                     limite = min(limite, pagina)      # esta é a última página real
 
             contagem = await self._contagem_plan(media)
-            anime_escolhido = self._escolher(media, vistos, descartes, contagem, mods)
+            anime_escolhido = self._escolher(media, vistos, descartes, contagem, mods, somente_unicos)
             if anime_escolhido:
                 break
 
@@ -1012,7 +1107,7 @@ class AnimeUtils:
         # então usa ela como último recurso em vez de falhar com candidatos disponíveis.
         if not anime_escolhido and 1 not in tentadas:
             contagem = await self._contagem_plan(cache[1])
-            anime_escolhido = self._escolher(cache[1], vistos, descartes, contagem, mods)
+            anime_escolhido = self._escolher(cache[1], vistos, descartes, contagem, mods, somente_unicos)
 
         log("OK" if anime_escolhido else "sem candidato válido")
         return anime_escolhido

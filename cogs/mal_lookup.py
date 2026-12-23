@@ -3,6 +3,7 @@ import aiohttp
 import json
 import os
 import sqlite3
+import statistics
 
 import discord
 from discord.ext import commands
@@ -12,6 +13,10 @@ from discord import app_commands
 MAL_CLIENT_ID: str = os.getenv("MAL_CLIENT_ID", "")
 MAL_API_BASE        = "https://api.myanimelist.net/v2"
 ANILIST_API_BASE    = "https://graphql.anilist.co"
+
+# Constantes do pseudomean (média bayesiana). Ajuste conforme preferir.
+PSEUDOMEAN_PRIOR = 6.5   # nota "esperada" quando há pouca informação
+PSEUDOMEAN_PESO  = 14    # quantas notas "fictícias" a prior vale
 
 STATUS_LABEL_ANIME = {
     "watching":      "Assistindo",
@@ -88,12 +93,26 @@ def _buscar_entradas_locais(item_id: str, tipo: str, usuarios: list[str]) -> dic
     return result
 
 
-def _calcular_media(entradas: dict[str, dict]) -> tuple[float, int]:
-    """Retorna (média, total_com_nota) considerando apenas notas > 0."""
+def _estatisticas_footer(entradas: dict[str, dict]) -> str:
+    """
+    Monta o texto do footer:
+    Pseudomean: X • Mean: X • Std: X • Scores: N • Completed: N
+    """
     notas = [e.get("score", 0) for e in entradas.values() if e.get("score", 0) > 0]
+    completos = sum(1 for e in entradas.values() if e.get("status") == "completed")
+
     if not notas:
-        return 0.0, 0
-    return round(sum(notas) / len(notas), 2), len(notas)
+        return f"Scores: 0 • Completed: {completos}"
+
+    n = len(notas)
+    mean = sum(notas) / n
+    std = statistics.pstdev(notas)  # desvio padrão populacional
+    pseudomean = (sum(notas) + PSEUDOMEAN_PRIOR * PSEUDOMEAN_PESO) / (n + PSEUDOMEAN_PESO)
+
+    return (
+        f"Pseudomean: {pseudomean:.3f} • Mean: {mean:.3f} • Std: {std:.3f} "
+        f"• Scores: {n} • Completed: {completos}"
+    )
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -194,6 +213,100 @@ def _campos_extra_manga(dados_mal: dict, extra_al: dict) -> list[tuple[str, str]
         campos.append(("Ano", str(ano)))
 
     return campos
+
+
+def _cor_da_capa(extra_al: dict, padrao: int) -> int:
+    """
+    Cor primária da capa, fornecida pelo AniList em coverImage.color (ex.:
+    "#f1a14d"). Se não houver, usa a cor padrão do comando.
+    """
+    cor = (extra_al.get("coverImage") or {}).get("color")
+    if cor:
+        try:
+            return int(cor.lstrip("#"), 16)
+        except ValueError:
+            pass
+    return padrao
+
+
+# ────────────────────────────────────────────────────────────────
+#  Helpers de listagem (uma única coluna por status)
+# ────────────────────────────────────────────────────────────────
+
+def _limitar_valor(linhas: list[str], limite: int = 1024) -> str:
+    """Junta as linhas respeitando um limite de caracteres."""
+    texto = "\n".join(linhas)
+    if len(texto) <= limite:
+        return texto
+
+    mantidas: list[str] = []
+    tamanho = 0
+    for i, linha in enumerate(linhas):
+        sufixo = f"\n… e mais {len(linhas) - i}"
+        if tamanho + len(linha) + 1 + len(sufixo) > limite:
+            return "\n".join(mantidas) + sufixo
+        mantidas.append(linha)
+        tamanho += len(linha) + 1
+    return "\n".join(mantidas)
+
+
+def _linhas_por_status(
+    entradas: dict[str, dict],
+    labels: dict[str, str],
+    status_ativo: str,
+    campo_progresso: str,
+    prefixo_progresso: str,
+) -> dict[str, list[str]]:
+    """
+    Agrupa os membros por status e devolve as linhas já formatadas:
+    `username` — EP 12 · **9/10**
+    """
+    por_status: dict[str, list[str]] = {}
+    for username, entrada in sorted(entradas.items(), key=lambda x: x[0].lower()):
+        status = entrada.get("status", "")
+        score  = entrada.get("score", 0)
+        prog   = entrada.get(campo_progresso, 0)
+
+        linha = f"`{username}`"
+        detalhes = []
+        if status == status_ativo and prog:
+            detalhes.append(f"{prefixo_progresso} {prog}")
+        if score and score > 0:
+            detalhes.append(f"**{score}/10**")
+        if detalhes:
+            linha += f" — {' · '.join(detalhes)}"
+
+        por_status.setdefault(labels.get(status, status), []).append(linha)
+    return por_status
+
+
+# Configuração de cada tipo (usada pelos comandos /mal_anime e /mal_manga)
+_CONFIG = {
+    "anime": {
+        "labels":    STATUS_LABEL_ANIME,
+        "ativo":     "watching",
+        "campo":     "num_episodes_watched",
+        "prefixo":   "EP",
+        "campos":    _campos_extra_anime,
+        "cor":       0x2E51A2,
+        "url":       "https://myanimelist.net/anime/",
+        "este":      "este anime",
+        "nao_achou": "Nenhum anime encontrado para",
+        "vazio":     "Nenhum membro da lista assistiu ou tem este anime na lista.",
+    },
+    "manga": {
+        "labels":    STATUS_LABEL_MANGA,
+        "ativo":     "reading",
+        "campo":     "num_chapters_read",
+        "prefixo":   "Cap",
+        "campos":    _campos_extra_manga,
+        "cor":       0x4E0D0D,
+        "url":       "https://myanimelist.net/manga/",
+        "este":      "este mangá",
+        "nao_achou": "Nenhum mangá encontrado para",
+        "vazio":     "Nenhum membro da lista leu ou tem este mangá na lista.",
+    },
+}
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -306,6 +419,7 @@ _ANILIST_EXTRA_QUERY = """
 query ($idMal: Int, $type: MediaType) {
   Media(idMal: $idMal, type: $type) {
     bannerImage
+    coverImage { color }
     format
     averageScore
     startDate { year }
@@ -408,9 +522,9 @@ async def _buscar_extra_anilist(session: aiohttp.ClientSession, mal_id: int, tip
     return data.get("Media") or {}
 
 
-# ──────────────────────────────────────────────────────────────────
+# ────────────────────────────────────────────────────────────────
 #  Cog
-# ──────────────────────────────────────────────────────────────────
+# ────────────────────────────────────────────────────────────────
 
 class MalLookupCog(commands.Cog):
     """Busca o status de um anime/mangá específico para todos os membros monitorados."""
@@ -479,18 +593,61 @@ class MalLookupCog(commands.Cog):
             return []
 
     # ──────────────────────────────────────────
-    #  /mal_anime
+    #  Resolução do item (MAL 1ª barreira / AniList 2ª barreira)
     # ──────────────────────────────────────────
 
-    @app_commands.command(
-        name="mal_anime",
-        description="Veja o status e notas de todos os membros para um anime específico."
-    )
-    @app_commands.describe(anime="Nome do anime para buscar")
-    @app_commands.autocomplete(anime=_autocomplete_anime)
-    async def mal_anime(self, interaction: discord.Interaction, anime: str):
+    async def _resolver(self, session: aiohttp.ClientSession, valor: str, tipo: str):
+        """
+        Retorna (item_id, titulo, capa_url, dados_mal) ou None se nada for
+        encontrado. `valor` é o ID (vindo do autocomplete) ou um texto livre.
+        """
+        if tipo == "anime":
+            f_det, f_det_al = _buscar_detalhes_anime, _buscar_detalhes_anime_anilist
+            f_busca, f_busca_al = _buscar_anime, _buscar_anime_anilist
+            chave, rotulo = "num_episodes", "Anime"
+        else:
+            f_det, f_det_al = _buscar_detalhes_manga, _buscar_detalhes_manga_anilist
+            f_busca, f_busca_al = _buscar_manga, _buscar_manga_anilist
+            chave, rotulo = "num_chapters", "Mangá"
+
+        if valor.isdigit():
+            item_id   = int(valor)
+            dados_mal = await f_det(session, item_id)
+            titulo    = dados_mal.get("title")
+            capa_url  = (dados_mal.get("main_picture") or {}).get("medium")
+
+            if not titulo:
+                dados_al = await f_det_al(session, item_id)
+                titulo   = dados_al.get("title")
+                capa_url = capa_url or (dados_al.get("main_picture") or {}).get("medium")
+                dados_mal.setdefault(chave, dados_al.get(chave))
+
+            if not titulo:
+                titulo = f"{rotulo} #{item_id}"
+            return item_id, titulo, capa_url, dados_mal
+
+        resultados = await f_busca(session, valor)
+        if not resultados:
+            resultados = await f_busca_al(session, valor)
+        if not resultados:
+            return None
+
+        primeiro = resultados[0]["node"]
+        return (
+            primeiro["id"],
+            primeiro["title"],
+            (primeiro.get("main_picture") or {}).get("medium"),
+            primeiro,  # já traz mean/studios/etc. quando vem do MAL
+        )
+
+    # ──────────────────────────────────────────
+    #  Montagem da resposta
+    # ──────────────────────────────────────────
+
+    async def _responder(self, interaction: discord.Interaction, valor_busca: str, tipo: str):
         await interaction.response.defer()
 
+        cfg      = _CONFIG[tipo]
         guild_id = interaction.guild_id
         usuarios = _carregar_usuarios(guild_id)
 
@@ -502,109 +659,63 @@ class MalLookupCog(commands.Cog):
             return
 
         session   = await self._get_session()
-        titulo    = None
-        capa_url  = None
-        dados_mal = {}
+        resolvido = await self._resolver(session, valor_busca, tipo)
+        if not resolvido:
+            await interaction.followup.send(
+                f"{cfg['nao_achou']} **{valor_busca}**.", ephemeral=True
+            )
+            return
+        item_id, titulo, capa_url, dados_mal = resolvido
 
-        # Resolve ID e detalhes via API (1ª barreira: MAL / 2ª barreira: AniList)
-        if anime.isdigit():
-            anime_id  = int(anime)
-            dados_mal = await _buscar_detalhes_anime(session, anime_id)
-            titulo    = dados_mal.get("title")
-            capa_url  = dados_mal.get("main_picture", {}).get("medium")
-
-            if not titulo:
-                dados_al  = await _buscar_detalhes_anime_anilist(session, anime_id)
-                titulo    = dados_al.get("title")
-                capa_url  = capa_url or dados_al.get("main_picture", {}).get("medium")
-                dados_mal.setdefault("num_episodes", dados_al.get("num_episodes"))
-
-            if not titulo:
-                titulo = f"Anime #{anime_id}"
-        else:
-            resultados = await _buscar_anime(session, anime)
-            if not resultados:
-                resultados = await _buscar_anime_anilist(session, anime)
-
-            if not resultados:
-                await interaction.followup.send(
-                    f"Nenhum anime encontrado para **{anime}**.", ephemeral=True
-                )
-                return
-
-            primeiro  = resultados[0]["node"]
-            anime_id  = primeiro["id"]
-            titulo    = primeiro["title"]
-            capa_url  = primeiro.get("main_picture", {}).get("medium")
-            dados_mal = primeiro  # já traz mean/studios/start_season/source quando vem do MAL
-
-        # Dados complementares: banner (só existe no AniList) + fallback de
-        # formato/nota/estúdio/ano/fonte quando o MAL não trouxe algo
-        extra_al   = await _buscar_extra_anilist(session, anime_id, "anime")
+        # Dados complementares: banner, cor da capa e fallback de campos (AniList)
+        extra_al   = await _buscar_extra_anilist(session, item_id, tipo)
         banner_url = extra_al.get("bannerImage")
+        cor        = _cor_da_capa(extra_al, cfg["cor"])
 
-        # Busca entradas direto no banco local
-        entradas = _buscar_entradas_locais(str(anime_id), "anime", usuarios)
-        media, total_notas = _calcular_media(entradas)
-
-        mal_url = f"https://myanimelist.net/anime/{anime_id}"
-
-        # Linha 1: média do servidor
-        if media > 0:
-            media_str = f"Média do servidor: **{media:.2f}/10** ({total_notas} nota(s))"
-        else:
-            media_str = "Média do servidor: **sem notas ainda**"
-
-        embed = discord.Embed(
-            title=titulo,
-            url=mal_url,
-            description=media_str,
-            color=0x2E51A2,
+        entradas   = _buscar_entradas_locais(str(item_id), tipo, usuarios)
+        por_status = _linhas_por_status(
+            entradas, cfg["labels"], cfg["ativo"], cfg["campo"], cfg["prefixo"]
         )
+        campos     = cfg["campos"](dados_mal, extra_al)
+        rodape     = _estatisticas_footer(entradas)
+        mal_url    = f"{cfg['url']}{item_id}"
+
+        embed = discord.Embed(title=titulo, url=mal_url, color=cor)
         if capa_url:
             embed.set_thumbnail(url=capa_url)
         if banner_url:
             embed.set_image(url=banner_url)
 
-        # Grade de dados (estilo AniSearch): Episódios, Formato, Nota, Estúdio, Ano, Fonte
-        for label, valor in _campos_extra_anime(dados_mal, extra_al):
+        # Grade de dados (Episódios/Capítulos, Formato, Nota, Estúdio/Autor, Ano, ...)
+        for label, valor in campos:
             embed.add_field(name=label, value=valor, inline=True)
 
-        if entradas:
-            por_status: dict[str, list[str]] = {}
-            for username, entrada in sorted(entradas.items(), key=lambda x: x[0].lower()):
-                status = entrada.get("status", "")
-                score  = entrada.get("score", 0)
-                eps    = entrada.get("num_episodes_watched", 0)
-
-                label = STATUS_LABEL_ANIME.get(status, status)
-                linha = f"`{username}`"
-
-                detalhes = []
-                if status == "watching" and eps:
-                    detalhes.append(f"EP {eps}")
-                if score and score > 0:
-                    detalhes.append(f"**{score}/10**")
-
-                if detalhes:
-                    linha += f" — {' · '.join(detalhes)}"
-
-                por_status.setdefault(label, []).append(linha)
-
+        if por_status:
             for status_label, linhas in por_status.items():
-                embed.add_field(name=status_label, value="\n".join(linhas), inline=False)
+                embed.add_field(name=status_label, value=_limitar_valor(linhas), inline=False)
         else:
             embed.add_field(
                 name="Nenhuma entrada encontrada",
-                value="Nenhum membro da lista assistiu ou tem este anime na lista.",
+                value=cfg["vazio"],
                 inline=False,
             )
 
-        embed.set_footer(
-            text=f"{len(entradas)} de {len(usuarios)} membros têm este anime na lista"
-        )
+        embed.set_footer(text=rodape)
         await interaction.followup.send(embed=embed)
-        print(f"[MAL Lookup] {interaction.user} buscou anime '{titulo}' na guild {guild_id}.")
+        print(f"[MAL Lookup] {interaction.user} buscou {tipo} '{titulo}' na guild {guild_id}.")
+
+    # ──────────────────────────────────────────
+    #  /mal_anime
+    # ──────────────────────────────────────────
+
+    @app_commands.command(
+        name="mal_anime",
+        description="Veja o status e notas de todos os membros para um anime específico."
+    )
+    @app_commands.describe(anime="Nome do anime para buscar")
+    @app_commands.autocomplete(anime=_autocomplete_anime)
+    async def mal_anime(self, interaction: discord.Interaction, anime: str):
+        await self._responder(interaction, anime, "anime")
 
     # ──────────────────────────────────────────
     #  /mal_manga
@@ -617,122 +728,7 @@ class MalLookupCog(commands.Cog):
     @app_commands.describe(manga="Nome do mangá para buscar")
     @app_commands.autocomplete(manga=_autocomplete_manga)
     async def mal_manga(self, interaction: discord.Interaction, manga: str):
-        await interaction.response.defer()
-
-        guild_id = interaction.guild_id
-        usuarios = _carregar_usuarios(guild_id)
-
-        if not usuarios:
-            await interaction.followup.send(
-                "Nenhum usuário monitorado neste servidor. Use `/mal_entrar` para se adicionar.",
-                ephemeral=True,
-            )
-            return
-
-        session   = await self._get_session()
-        titulo    = None
-        capa_url  = None
-        dados_mal = {}
-
-        # Resolve ID e detalhes via API (1ª barreira: MAL / 2ª barreira: AniList)
-        if manga.isdigit():
-            manga_id  = int(manga)
-            dados_mal = await _buscar_detalhes_manga(session, manga_id)
-            titulo    = dados_mal.get("title")
-            capa_url  = dados_mal.get("main_picture", {}).get("medium")
-
-            if not titulo:
-                dados_al  = await _buscar_detalhes_manga_anilist(session, manga_id)
-                titulo    = dados_al.get("title")
-                capa_url  = capa_url or dados_al.get("main_picture", {}).get("medium")
-                dados_mal.setdefault("num_chapters", dados_al.get("num_chapters"))
-
-            if not titulo:
-                titulo = f"Mangá #{manga_id}"
-        else:
-            resultados = await _buscar_manga(session, manga)
-            if not resultados:
-                resultados = await _buscar_manga_anilist(session, manga)
-
-            if not resultados:
-                await interaction.followup.send(
-                    f"Nenhum mangá encontrado para **{manga}**.", ephemeral=True
-                )
-                return
-
-            primeiro  = resultados[0]["node"]
-            manga_id  = primeiro["id"]
-            titulo    = primeiro["title"]
-            capa_url  = primeiro.get("main_picture", {}).get("medium")
-            dados_mal = primeiro  # já traz mean/authors/start_date quando vem do MAL
-
-        # Dados complementares: banner (só existe no AniList) + fallback de
-        # formato/nota/ano quando o MAL não trouxe algo
-        extra_al   = await _buscar_extra_anilist(session, manga_id, "manga")
-        banner_url = extra_al.get("bannerImage")
-
-        # Busca entradas direto no banco local
-        entradas = _buscar_entradas_locais(str(manga_id), "manga", usuarios)
-        media, total_notas = _calcular_media(entradas)
-
-        mal_url = f"https://myanimelist.net/manga/{manga_id}"
-
-        # Linha 1: média do servidor
-        if media > 0:
-            media_str = f"Média do servidor: **{media:.2f}/10** ({total_notas} nota(s))"
-        else:
-            media_str = "Média do servidor: **sem notas ainda**"
-
-        embed = discord.Embed(
-            title=titulo,
-            url=mal_url,
-            description=media_str,
-            color=0x4E0D0D,
-        )
-        if capa_url:
-            embed.set_thumbnail(url=capa_url)
-        if banner_url:
-            embed.set_image(url=banner_url)
-
-        # Grade de dados (estilo AniSearch): Capítulos, Formato, Nota, Autor, Ano
-        for label, valor in _campos_extra_manga(dados_mal, extra_al):
-            embed.add_field(name=label, value=valor, inline=True)
-
-        if entradas:
-            por_status: dict[str, list[str]] = {}
-            for username, entrada in sorted(entradas.items(), key=lambda x: x[0].lower()):
-                status = entrada.get("status", "")
-                score  = entrada.get("score", 0)
-                caps   = entrada.get("num_chapters_read", 0)
-
-                label = STATUS_LABEL_MANGA.get(status, status)
-                linha = f"`{username}`"
-
-                detalhes = []
-                if status == "reading" and caps:
-                    detalhes.append(f"Cap {caps}")
-                if score and score > 0:
-                    detalhes.append(f"**{score}/10**")
-
-                if detalhes:
-                    linha += f" — {' · '.join(detalhes)}"
-
-                por_status.setdefault(label, []).append(linha)
-
-            for status_label, linhas in por_status.items():
-                embed.add_field(name=status_label, value="\n".join(linhas), inline=False)
-        else:
-            embed.add_field(
-                name="Nenhuma entrada encontrada",
-                value="Nenhum membro da lista leu ou tem este mangá na lista.",
-                inline=False,
-            )
-
-        embed.set_footer(
-            text=f"{len(entradas)} de {len(usuarios)} membros têm este mangá na lista"
-        )
-        await interaction.followup.send(embed=embed)
-        print(f"[MAL Lookup] {interaction.user} buscou manga '{titulo}' na guild {guild_id}.")
+        await self._responder(interaction, manga, "manga")
 
 
 async def setup(bot: commands.Bot):

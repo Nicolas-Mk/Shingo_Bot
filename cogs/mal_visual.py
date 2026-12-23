@@ -4,8 +4,9 @@ Utilitários visuais compartilhados para os cards em PNG do MAL Tracker
 
 Este módulo concentra TUDO que é geração/tratamento de imagem: primitivas
 de desenho (fontes, máscaras, ícones, quebra de texto, supersampling), os
-geradores de card completos (lote de atividades e cabeçalho do relatório),
-a compressão de avatares/capas e o carregamento de assets do disco.
+geradores de card completos (lote de atividades, cabeçalho do relatório e
+card de quest/roleta concluída), a compressão de avatares/capas e o
+carregamento de assets do disco.
 
 Ele não conhece nada de Discord, MyAnimeList ou lógica de negócio: recebe
 dados simples (str, int, bytes, dict) e devolve bytes (PNG/JPEG). Quem
@@ -50,8 +51,8 @@ _TEXT_MAIN  = (222, 226, 235)
 _TEXT_MUTED = (135, 143, 160)
 
 _CARD_W    = 780
-_HEADER_H  = 88
-_ROW_H     = 172
+_HEADER_H  = 70
+_ROW_H     = 156   # altura da linha, já incluindo o _GAP
 _GAP       = 10
 _PAD       = 16
 
@@ -66,6 +67,7 @@ _SS = 3
 # Cores de destaque por tipo, usadas nos cards
 COR_ANIME: Cor = (99, 155, 255)   # azul
 COR_MANGA: Cor = (255, 130, 130)  # vermelho/rosa
+COR_QUEST: Cor = (230, 126, 34)   # laranja (quest / roleta concluída)
 
 _PLACEHOLDER_COVER  = None
 _PLACEHOLDER_AVATAR = None
@@ -294,22 +296,23 @@ def gerar_imagem_lote(
 
     Cada item em `itens` deve ter as chaves:
         icone, label, titulo, meta (str opcional), timestamp (str), capa (bytes | None)
+    e, opcionalmente:
+        selo (bytes | None): imagem de um emoji/selo, desenhada na borda direita
+        da linha, centralizada na vertical com a linha de `meta`.
 
     Desenhado em escala _SS e reduzido no final para eliminar serrilhado.
     """
     s = _SS
     pad, header_h, row_h, gap, card_w = _PAD * s, _HEADER_H * s, _ROW_H * s, _GAP * s, _CARD_W * s
+    raio = 8 * s                 # mesmo raio nas linhas e nas capas
+    linha_h = row_h - gap        # altura do retângulo = altura da capa
 
     n = len(itens)
-    altura = pad * 2 + header_h + n * row_h + max(0, n - 1) * gap
+    altura = pad * 2 + header_h + n * row_h - gap
     canvas = Image.new("RGB", (card_w, altura), _BG)
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle((0, 0, card_w - 1, altura - 1), radius=14 * s, fill=_CARD_BG)
 
-    # Tamanhos definidos como proporção da largura do card (não em px absolutos),
-    # pra continuar legível tanto em tela de desktop quanto de celular — o Discord
-    # sempre escala a imagem inteira pra caber na largura disponível, então o que
-    # importa é a razão fonte/canvas, não o valor em pixels do arquivo original.
     f_user   = _fonte(27 * s, negrito=True)
     f_sub    = _fonte(17 * s)
     f_status = _fonte(20 * s)
@@ -321,27 +324,32 @@ def gerar_imagem_lote(
     avatar_img = _abrir_imagem(avatar_bytes, _placeholder_avatar())
     av = ImageOps.fit(avatar_img, (av_tam, av_tam))
     canvas.paste(av, (pad, pad), _mascara_circular((av_tam, av_tam)))
-    draw.ellipse((pad, pad, pad + av_tam, pad + av_tam), outline=cor_destaque, width=3 * s)
 
     cab_texto_x = pad + av_tam + 16 * s
     draw.text((cab_texto_x, pad + 2 * s), f"@{usuario}", font=f_user, fill=(255, 255, 255))
-    draw.text((cab_texto_x, pad + 2 * s + 34 * s), subtitulo, font=f_sub, fill=_TEXT_MUTED)
+    draw.text((cab_texto_x, pad + 36 * s), subtitulo, font=f_sub, fill=_TEXT_MUTED)
+
+    # Capa: só os cantos da esquerda são arredondados, os da direita ficam retos
+    cov_largura = int(linha_h * _COVER_RATIO)
+    mascara_capa = Image.new("L", (cov_largura, linha_h), 0)
+    ImageDraw.Draw(mascara_capa).rounded_rectangle(
+        (0, 0, cov_largura - 1, linha_h - 1),
+        radius=raio, fill=255, corners=(True, False, False, True),
+    )
 
     # ── Linhas de atividade ──
     y = pad + header_h
     for item in itens:
-        draw.rounded_rectangle((pad, y, card_w - pad, y + row_h - gap), radius=10 * s, fill=_ROW_BG)
+        draw.rounded_rectangle((pad, y, card_w - pad - 1, y + linha_h - 1), radius=raio, fill=_ROW_BG)
 
-        cov_altura = row_h - gap - 16 * s
-        cov_largura = int(cov_altura * _COVER_RATIO)
         cover_img = _abrir_imagem(item.get("capa"), _placeholder_cover())
-        cov = ImageOps.fit(cover_img, (cov_largura, cov_altura))
-        canvas.paste(cov, (pad + 8 * s, y + 8 * s), _mascara_arredondada((cov_largura, cov_altura), 8 * s))
+        cov = ImageOps.fit(cover_img, (cov_largura, linha_h))
+        canvas.paste(cov, (pad, y), mascara_capa)
 
-        linha_texto_x = pad + 8 * s + cov_largura + 16 * s
+        linha_texto_x = pad + cov_largura + 16 * s
         largura_max = card_w - pad - 12 * s - linha_texto_x
 
-        status_y = y + 24 * s
+        status_y = y + 16 * s
         status_raio = 12 * s
         status_cx = linha_texto_x + status_raio
         status_cy = status_y + 13 * s
@@ -355,15 +363,63 @@ def gerar_imagem_lote(
             draw.text((card_w - pad - 10 * s - ts_w, status_y + 2 * s), item["timestamp"], font=f_meta, fill=_TEXT_MUTED)
 
         titulo_disp = _truncar_texto(draw, item["titulo"], f_title, largura_max)
-        draw.text((linha_texto_x, y + 64 * s), titulo_disp, font=f_title, fill=cor_destaque)
+        draw.text((linha_texto_x, y + 58 * s), titulo_disp, font=f_title, fill=cor_destaque)
+
+        selo_bytes = item.get("selo")
+        selo_tam = 52 * s
+
+        meta_y = y + 104 * s
+        bb_meta = draw.textbbox((0, 0), "A0", font=f_meta)
+        meta_cy = meta_y + (bb_meta[1] + bb_meta[3]) / 2
 
         if item.get("meta"):
-            meta_disp = _truncar_texto(draw, item["meta"], f_meta, largura_max)
-            draw.text((linha_texto_x, y + 112 * s), meta_disp, font=f_meta, fill=_TEXT_MAIN)
+            # com selo, o texto não pode invadir a borda direita
+            largura_meta = largura_max - (selo_tam + 12 * s) if selo_bytes else largura_max
+            meta_disp = _truncar_texto(draw, item["meta"], f_meta, largura_meta)
+            draw.text((linha_texto_x, meta_y), meta_disp, font=f_meta, fill=_TEXT_MAIN)
+
+        if selo_bytes:
+            try:
+                selo = Image.open(BytesIO(selo_bytes)).convert("RGBA").resize((selo_tam, selo_tam), Image.LANCZOS)
+                if item.get("meta"):
+                    selo_y = int(round(meta_cy - selo_tam / 2))
+                else:
+                    selo_y = y + linha_h - 12 * s - selo_tam
+                canvas.paste(selo, (card_w - pad - 14 * s - selo_tam, selo_y), selo)
+            except Exception as e:
+                print(f"[MAL Visual] ⚠️  Não consegui desenhar o selo: {e}")
 
         y += row_h
 
     return _finalizar_canvas(canvas)
+
+
+def gerar_imagem_quest(
+    usuario: str,
+    avatar_bytes: bytes | None,
+    titulo: str,
+    meta: str,
+    subtitulo: str,
+    capa_bytes: bytes | None,
+    selo_bytes: bytes | None,
+    timestamp: str = "",
+    cor_destaque: Cor = COR_QUEST,
+) -> bytes:
+    """
+    Card de quest/roleta concluída: um único item "Completou" no mesmo estilo
+    dos cards de atualização, com o emoji da origem (selo) na borda direita,
+    alinhado à linha de `meta`. `meta` costuma ser a recompensa (ex.: "+1728 flingers").
+    """
+    item = {
+        "icone": "completed",
+        "label": "Completou",
+        "titulo": titulo,
+        "meta": meta,
+        "timestamp": timestamp,
+        "capa": capa_bytes,
+        "selo": selo_bytes,
+    }
+    return gerar_imagem_lote(usuario, avatar_bytes, [item], cor_destaque, subtitulo)
 
 
 def gerar_imagem_cabecalho(

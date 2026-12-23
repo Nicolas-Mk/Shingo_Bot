@@ -1,14 +1,19 @@
 import json
+import os
+import logging
 import sqlite3
 import asyncio
 import aiohttp
-from datetime import datetime, timezone, timedelta
+from datetime import timezone, timedelta
 
 import discord
 from discord.ext import commands
 from discord import app_commands
 
 from cogs.config_cog import get_config
+from cogs.utils.filtros_utils import GENEROS, ids_filtrados
+
+logger = logging.getLogger(__name__)
 
 MAL_API_BASE = "https://api.myanimelist.net/v2"
 BRASILIA = timezone(timedelta(hours=-3))
@@ -16,11 +21,12 @@ BRASILIA = timezone(timedelta(hours=-3))
 PONTOS_TOP = 0.2         # pontos por aparecer nos favoritos do MAL de um membro
 MIN_MEMBROS = 5         # mínimo de membros que assistiram p/ entrar na média
 TOP_SERVIDOR_SIZE = 50  # quantos animes compõem o ranking total
-PAGE_SIZE = 10           # itens exibidos por página (máx. 10 embeds por mensagem no Discord)
+PAGE_SIZE = 10           # itens exibidos por página (o select do Discord aceita até 25 opções)
+TITULO_MAX = 80          # corta títulos muito longos para a linha caber bonita
 
 
 # ──────────────────────────────────────────────────────────────────
-#  Helpers de banco
+#  Helpers de banco (bloqueantes: chame via asyncio.to_thread)
 # ──────────────────────────────────────────────────────────────────
 
 def carregar_usuarios(guild_id: int) -> list[str]:
@@ -160,10 +166,6 @@ async def buscar_titulos_mal(
     item_ids: list[str],
     mal_client_id: str,
 ) -> dict[str, dict]:
-    import os
-    import logging
-    logger = logging.getLogger(__name__)
-
     headers = {"X-MAL-CLIENT-ID": mal_client_id or os.getenv("MAL_CLIENT_ID", "")}
     titulos = {}
 
@@ -233,60 +235,42 @@ def build_embed(
     total_pages: int,
     num_usuarios: int,
 ) -> discord.Embed:
-    agora = datetime.now(BRASILIA).strftime("%d/%m/%Y %H:%M")
-
     start = page * PAGE_SIZE
     end = start + PAGE_SIZE
     itens_pagina = ranking[start:end]
 
-    embed = discord.Embed(
-        title="Top do Servidor — MyAnimeList",
-        description=f"Baseado em **{num_usuarios}** usuário(s) · {agora}",
-        color=0x2E51A2,
-    )
+    embed = discord.Embed(title="Top do Servidor — MyAnimeList", color=0x2E51A2)
     embed.set_thumbnail(
         url="https://image.myanimelist.net/ui/OK6W_koKDTOqqqLDbIoPAiC8a86sHufn_jOI-JGtoCQ"
     )
 
+    # duas linhas por item:
+    #   #pos  [nome](link)
+    #   Média servidor: X/10 (N membros)
     for i, entry in enumerate(itens_pagina):
         pos = start + i + 1
         item_id = entry["item_id"]
-        info = titulos.get(item_id, {})
-        titulo = info.get("title", f"Anime #{item_id}")
+        titulo = titulos.get(item_id, {}).get("title", f"Anime #{item_id}")
+        if len(titulo) > TITULO_MAX:
+            titulo = titulo[:TITULO_MAX - 1].rstrip() + "…"
+        titulo = titulo.replace("[", "(").replace("]", ")")
         url = f"https://myanimelist.net/anime/{item_id}"
 
-        pontos_top = entry["pontos_top"]
         media_srv = entry["media_servidor"]
         membros = entry["membros_assistiram"]
-        membros_no_top = entry["membros_no_top"]
-        total = entry["pontuacao_total"]
 
         linhas = [f"**#{pos}**  [{titulo}]({url})"]
-
         if media_srv > 0:
             linhas.append(f"Média servidor: **{media_srv:.2f}/10** ({membros} membros)")
         else:
             linhas.append(f"{membros} membro(s) assistiram")
 
-        if pontos_top > 0:
-            tops_count = int(round(pontos_top / PONTOS_TOP))
-            nomes = ", ".join(f"`{u}`" for u in membros_no_top[:5])
-            if len(membros_no_top) > 5:
-                nomes += f" +{len(membros_no_top) - 5}"
-            linhas.append(f"Favorito de **{tops_count}** membro(s): {nomes}")
-
-        linhas.append(f"Total: **{total:.1f} pts**")
-
-        embed.add_field(
-            name="\u200b",
-            value="\n".join(linhas),
-            inline=False,
-        )
+        embed.add_field(name="\u200b", value="\n".join(linhas), inline=False)
 
     embed.set_footer(
         text=(
             f"Página {page + 1}/{total_pages} · Média = mín. {MIN_MEMBROS} membros com nota · "
-            f"Selecione um anime abaixo pra ver as notas de cada membro"
+            f"Use o botão Notas pra ver a nota de cada membro"
         )
     )
     return embed
@@ -479,12 +463,19 @@ class MalTopCog(commands.Cog):
         name="mal_top_servidor",
         description="Mostra o top de animes do servidor (10 por página).",
     )
-    async def mal_top_servidor(self, interaction: discord.Interaction):
+    @app_commands.guild_only()
+    @app_commands.describe(ano="Ano de lançamento", genero="Gênero")
+    @app_commands.choices(genero=GENEROS)
+    async def mal_top_servidor(
+        self,
+        interaction: discord.Interaction,
+        ano: app_commands.Range[int, 1900, 2100] | None = None,
+        genero: app_commands.Choice[str] | None = None,
+    ):
+        # defer o mais cedo possível: o Discord só dá 3s para a primeira resposta
         await interaction.response.defer()
 
-        guild_id = interaction.guild_id
-        usuarios = carregar_usuarios(guild_id)
-
+        usuarios = await asyncio.to_thread(carregar_usuarios, interaction.guild_id)
         if not usuarios:
             await interaction.followup.send(
                 "Nenhum usuário monitorado ainda. Use `/mal_entrar` para se adicionar!",
@@ -494,7 +485,7 @@ class MalTopCog(commands.Cog):
 
         todos_snapshots: dict[str, list[dict]] = {}
         for username in usuarios:
-            snaps = carregar_snapshots_anime(username)
+            snaps = await asyncio.to_thread(carregar_snapshots_anime, username)
             if snaps:
                 todos_snapshots[username] = snaps
 
@@ -505,38 +496,65 @@ class MalTopCog(commands.Cog):
             )
             return
 
-        ranking = calcular_ranking(todos_snapshots)
+        filtros = []
+        if ano is not None:
+            filtros.append(f"Ano: **{ano}**")
+        if genero is not None:
+            filtros.append(f"Gênero: **{genero.name}**")
 
+        # filtra ANTES do ranking, senão só filtraria dentro do top 50 geral
+        if filtros:
+            ids = await asyncio.to_thread(
+                ids_filtrados, "anime", ano, genero.value if genero else None
+            )
+            todos_snapshots = {
+                user: [s for s in snaps if s["item_id"] in ids]
+                for user, snaps in todos_snapshots.items()
+            }
+
+        ranking = await asyncio.to_thread(calcular_ranking, todos_snapshots)
         if not ranking:
             await interaction.followup.send(
-                "Dados insuficientes para gerar o ranking. "
-                "É preciso que os membros tenham animes completos com notas em suas listas.",
-                ephemeral=True,
+                "Nenhum anime completo encontrado para este ranking.", ephemeral=True
             )
             return
 
-        import os
-        mal_client_id = os.getenv("MAL_CLIENT_ID", "")
-        item_ids = [entry["item_id"] for entry in ranking]
-
         async with aiohttp.ClientSession() as session:
-            titulos = await buscar_titulos_mal(session, item_ids, mal_client_id)
+            titulos = await buscar_titulos_mal(
+                session,
+                [entry["item_id"] for entry in ranking],
+                os.getenv("MAL_CLIENT_ID", ""),
+            )
 
-        num_usuarios = len(todos_snapshots)
         view = RankingView(
             ranking=ranking,
             titulos=titulos,
-            num_usuarios=num_usuarios,
+            num_usuarios=len(todos_snapshots),
             autor_id=interaction.user.id,
         )
 
-        await interaction.followup.send(embed=view.embed_atual(), view=view)
+        # o "content" continua na mensagem ao trocar de página
+        extra = {"content": " · ".join(filtros)} if filtros else {}
+        await interaction.followup.send(embed=view.embed_atual(), view=view, **extra)
 
     @mal_top_servidor.error
     async def mal_top_servidor_error(self, interaction: discord.Interaction, error):
-        await interaction.followup.send(
-            f"Ocorreu um erro ao gerar o ranking: `{error}`", ephemeral=True
-        )
+        original = getattr(error, "original", error)
+
+        # interação já expirada (10062) ou webhook inexistente (10015): não há mais como
+        # responder ao usuário, então só registra no log (evita o traceback em cascata)
+        if isinstance(original, discord.NotFound) and original.code in (10062, 10015):
+            print("[MalTop] A interação expirou antes de ser respondida (event loop ocupado?).")
+            return
+
+        msg = f"Ocorreu um erro ao gerar o ranking: `{original}`"
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except discord.HTTPException:
+            pass
 
 
 async def setup(bot: commands.Bot):

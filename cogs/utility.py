@@ -43,6 +43,15 @@ class UtilityCog(commands.Cog):
     def cog_unload(self):
         self.scan_calls.cancel()
 
+    async def _bloqueado(self, interaction: discord.Interaction) -> bool:
+        """Avisa e retorna True se o módulo estiver desligado no servidor."""
+        if modulo_ativo(interaction.guild_id, "utility"):
+            return False
+        await interaction.response.send_message(
+            "🚫 Este comando está desativado neste servidor.", ephemeral=True
+        )
+        return True
+
     def converter_x_para_fixup(self, texto: str) -> str:
         return re.sub(
             r"https?://(www\.)?(x\.com|twitter\.com)/",
@@ -127,6 +136,9 @@ class UtilityCog(commands.Cog):
         if message.author.bot:
             return
 
+        if message.guild and not modulo_ativo(message.guild.id, "utility"):
+            return
+
         if X_LINK_REGEX.search(message.content):
             try:
                 novo_link            = self.converter_x_para_fixup(message.content)
@@ -138,10 +150,6 @@ class UtilityCog(commands.Cog):
                     f"Isso aqui melhora a visualização no Discord, não custa nada:\n\n"
                     f"{novo_link}"
                 )
-                if usuarios_mencionados:
-                    mencoes   = " ".join([u.mention for u in usuarios_mencionados])
-                    resposta += f"\n\n**Usuários mencionados:** {mencoes}"
-
                 await message.channel.send(resposta)
             except discord.Forbidden:
                 print("[WARN] Sem permissão para apagar mensagem ou enviar resposta.")
@@ -241,6 +249,9 @@ class UtilityCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if payload.guild_id and not modulo_ativo(payload.guild_id, "utility"):
+            return
+
         if payload.emoji.id != RECEBA_EMOJI_ID or payload.user_id == self.bot.user.id:
             return
 
@@ -312,6 +323,8 @@ class UtilityCog(commands.Cog):
         pais="Código do país em inglês (ex: US, JP, FR) — padrão: BR",
     )
     async def clima(self, interaction: discord.Interaction, cidade: str, estado: str | None = None, pais: str | None = None):
+        if await self._bloqueado(interaction):
+            return
         await interaction.response.defer()
         embed, error = await get_weather(cidade, estado, pais)
         if embed:
@@ -320,12 +333,33 @@ class UtilityCog(commands.Cog):
             await interaction.followup.send(f"❌ {error}")
 
     @app_commands.command(name="anonimo", description="Envie uma mensagem anônima para outro usuário")
-    @app_commands.describe(destinatario="Quem receberá a mensagem", mensagem="Mensagem a ser enviada anonimamente")
-    async def anonimo(self, interaction: discord.Interaction, destinatario: discord.Member, mensagem: str):
+    @app_commands.describe(
+        destinatario="Quem receberá a mensagem",
+        mensagem="Mensagem a ser enviada anonimamente",
+        imagem="Imagem opcional para enviar junto (PNG, JPG, GIF ou WEBP)",
+    )
+    async def anonimo(
+        self,
+        interaction: discord.Interaction,
+        destinatario: discord.Member,
+        mensagem: str,
+        imagem: discord.Attachment | None = None,
+    ):
+        if await self._bloqueado(interaction):
+            return
         await interaction.response.defer(ephemeral=True)
         autor        = interaction.user
         guild_id     = interaction.guild_id
         CUSTO_ANONIMO = 25
+
+        # Valida a imagem antes de cobrar
+        if imagem is not None:
+            tipo = (imagem.content_type or "").lower()
+            if not tipo.startswith("image/"):
+                await interaction.followup.send(
+                    "❌ O arquivo enviado não é uma imagem válida.", ephemeral=True
+                )
+                return
 
         with sqlite3.connect("usuarios.db") as conn:
             c = conn.cursor()
@@ -348,7 +382,17 @@ class UtilityCog(commands.Cog):
                 description=mensagem,
                 color=discord.Color.purple()
             )
-            await destinatario.send(embed=embed_msg)
+
+            if imagem is not None:
+                # Reenvia como arquivo com nome neutro (não expõe o nome original
+                # e evita link do CDN que expira)
+                extensao = os.path.splitext(imagem.filename)[1].lower() or ".png"
+                nome_neutro = f"anonimo{extensao}"
+                arquivo = await imagem.to_file(filename=nome_neutro)
+                embed_msg.set_image(url=f"attachment://{nome_neutro}")
+                await destinatario.send(embed=embed_msg, file=arquivo)
+            else:
+                await destinatario.send(embed=embed_msg)
 
             await interaction.followup.send(
                 f"✅ Sua mensagem anônima foi enviada com sucesso!\n"
@@ -356,66 +400,13 @@ class UtilityCog(commands.Cog):
                 ephemeral=True
             )
 
-            async def desafio():
-                try:
-                    await destinatario.send(
-                        f"🤔 Quem você acha que te mandou essa mensagem? "
-                        f"Responda com o nome de usuário exato (sem @). Você tem **1 chance**!"
-                    )
-
-                    def check(m):
-                        return m.author == destinatario and isinstance(m.channel, discord.DMChannel)
-
-                    try:
-                        guess_msg = await self.bot.wait_for("message", check=check, timeout=300)
-                    except asyncio.TimeoutError:
-                        await destinatario.send("⏰ Tempo esgotado! Você não respondeu a tempo.")
-                        return
-                    tentativa_nome = guess_msg.content.strip().lower()
-                    nome_autor     = autor.name.lower()
-
-                    if tentativa_nome == nome_autor:
-                        # Usa o canal configurado; se não houver, avisa o destinatário
-                        canal_id     = get_config(guild_id, "canal_anonimo")
-                        canal_publico = interaction.guild.get_channel(canal_id) if canal_id else None
-
-                        if canal_publico:
-                            embed_exposto = discord.Embed(
-                                title="💀 Alguém foi desmascarado!",
-                                description=f"**{destinatario.mention} descobriu quem enviou a mensagem anônima!**",
-                                color=discord.Color.red()
-                            )
-                            embed_exposto.add_field(
-                                name="💌 Mensagem enviada por",
-                                value=f"**{autor.name}#{autor.discriminator}**",
-                                inline=False
-                            )
-                            embed_exposto.add_field(
-                                name="📨 Conteúdo da mensagem",
-                                value=f"```{mensagem}```",
-                                inline=False
-                            )
-                            embed_exposto.set_thumbnail(url=autor.display_avatar.url)
-                            await canal_publico.send(embed=embed_exposto)
-                        else:
-                            await destinatario.send(
-                                "⚠️ Canal de exposição não configurado no servidor. "
-                                "Peça a um admin para usar `/config_canal`."
-                            )
-                    else:
-                        await destinatario.send("🙊 Errou! A identidade continua oculta. 😉")
-                except Exception as e:
-                    print(f"Erro no desafio anônimo: {e}")
-
-            asyncio.create_task(desafio())
-
         except Exception as e:
             # Devolve os flingers se falhou ao enviar
             with sqlite3.connect("usuarios.db") as conn:
                 c = conn.cursor()
                 c.execute(
-                "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
-                (CUSTO_ANONIMO, autor.id, guild_id)
+                    "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
+                    (CUSTO_ANONIMO, autor.id, guild_id)
                 )
                 conn.commit()
 
@@ -428,6 +419,8 @@ class UtilityCog(commands.Cog):
 
     @app_commands.command(name="lupagom", description="Receba uma bênção aleatória do Lupagom")
     async def lupagom(self, interaction: discord.Interaction):
+        if await self._bloqueado(interaction):
+            return
         respostas = [
             "https://i.imgur.com/fDW2Mvo.gif",
             "💩",

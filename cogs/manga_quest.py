@@ -1,15 +1,23 @@
 """
-Quest pessoal de mangá: /manga_aleatorio, reroll, compra de cooldown, /manga_quests,
-/manga_abandonar, /manga_mural e a verificação das quests aceitas (inclusive as de origem
-'guilda', criadas pelo manga_pedido.py). Tabelas próprias (manga_quests, manga_quest_recusas):
-limite de quests ativas e cooldown de 12h são independentes dos de anime.
+Quest pessoal de mangá: /quest_manga, reroll, compra de cooldown, /manga_abandonar e a
+verificação das quests aceitas (inclusive as de origem 'guilda', criadas pelo manga_pedido.py).
+Tabelas próprias (manga_quests, manga_quest_recusas): limite de quests ativas e cooldown de 12h
+são independentes dos de anime. A listagem (/quest_lista) e o mural (/quest_mural) ficam em
+quest_geral.py, juntando anime e mangá.
+
+A conta do MAL/AniList usada na quest vem do Discord vinculado no /mal_entrar (coluna
+mal_usuarios.discord); o campo `usuario` do comando é opcional (ver _resolver_conta em anime_utils).
 
 A oferta da quest usa Discord Components V2 (discord.py 2.6+), igual ao anime: banner no topo,
 informações em texto com a capa à direita e os botões Aceitar / Recusar / Reroll dentro do
 próprio card.
+
+Quando uma quest é concluída, o fluxo é o mesmo do anime: o MAL Tracker chama `conferir_quests`
+antes de montar os cards e junta a recompensa ao card de "Completou" do próprio mangá (com o
+emoji da origem). Só o que não ganhar card de atualização é anunciado à parte por
+`anunciar_pagas`, com o card de conclusão de cogs/utils/conclusao_utils.py (tipo "manga").
 """
 import asyncio
-import math
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -28,14 +36,16 @@ from cogs.utils.anime_utils import (
     TABLE,
     _agora,
     _anexos,
+    _contas_do_discord,
     _fmt_data,
-    _fmt_dias_restantes,
     _fmt_venc,
     _mal_registrado_no_servidor,
+    _resolver_conta,
     _rodape_quest,
     _status_do_snapshot,
     _usuario_registrado,
 )
+from cogs.utils.conclusao_utils import CardsConclusao, texto_abandono
 from cogs.utils.manga_utils import (
     BANNER_QUEST_MANGA,
     DURACOES_MANGA,
@@ -49,7 +59,6 @@ from cogs.utils.manga_utils import (
     _embed_quest_manga,
     _ids_lidos,
     _max_quests_manga,
-    _raids_ativas_manga,
 )
 # GENEROS e DECADAS vivem em modificadores.py (compartilhados com o anime)
 from cogs.utils.modificadores import DECADAS, GENEROS, obter_modificadores
@@ -74,9 +83,12 @@ CUSTO_COMPRAR_COOLDOWN = 500
 # Os modificadores semanal (gênero) e sazonal (década) são aplicados no sorteio via
 # `mods` (ver cogs/utils/modificadores.py); GENEROS e DECADAS também ficam lá.
 
+# Emojis/subtítulos do card de conclusão: ver EMOJI_POR_ORIGEM e SUBTITULO_POR_ORIGEM em
+# cogs/utils/conclusao_utils.py.
+
 
 # ------------------------------- BANCO ---------------------------------
-# manga_quests.origem: 'pessoal' (/manga_aleatorio) ou 'guilda' (pedido da guilda).
+# manga_quests.origem: 'pessoal' (/quest_manga) ou 'guilda' (pedido da guilda).
 # Só as 'pessoal' contam no cooldown. manga_quest_recusas: contador de recusas por servidor.
 # O limite de quests ativas é MAX_QUESTS_ATIVAS_MANGA, +1 para quem comprou o
 # "Slot extra de quest" na loja (ver _max_quests_manga em manga_utils).
@@ -131,16 +143,19 @@ def _quests_ativas(discord_id: int, guild_id: int) -> list[tuple]:
     return rows
 
 
-def _quests_do_servidor(guild_id: int) -> list[tuple]:
+def _mal_ids_ativos(discord_id: int, guild_id: int) -> list[int]:
+    """
+    mal_ids das quests de mangá aceitas do usuário (qualquer origem). Usado para não sortear
+    de novo um mangá que já está em andamento.
+    """
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT discord_id, titulo, mal_id, recompensa, expira_em FROM manga_quests "
-            "WHERE guild_id = ? AND status = 'aceita' "
-            "AND (expira_em IS NULL OR expira_em > ?) ORDER BY aceita_em",
-            (guild_id, _agora()),
+            "SELECT mal_id FROM manga_quests "
+            "WHERE discord_id = ? AND guild_id = ? AND status = 'aceita'",
+            (discord_id, guild_id),
         ).fetchall()
     conn.close()
-    return rows
+    return [int(r[0]) for r in rows if r[0] is not None]
 
 
 def _segundos_restantes(criada_em: str) -> int:
@@ -252,17 +267,27 @@ def _trocar_quest(quest_id: int, discord_id: int, guild_id: int, manga: dict,
 
 
 def _aceitar_quest(quest_id: int) -> tuple[str | None, str | None]:
-    """(data_limite_iso, None) se aceitou, ou (None, "indisponivel"|"limite")."""
+    """(data_limite_iso, None) se aceitou, ou (None, "indisponivel"|"duplicada"|"limite").
+    "duplicada" = o usuário já tem uma quest aceita com o mesmo mangá (qualquer origem)."""
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute("BEGIN IMMEDIATE")  # serializa com o aceite de pedidos da guilda
         row = conn.execute(
-            "SELECT discord_id, guild_id, prazo_dias FROM manga_quests "
+            "SELECT discord_id, guild_id, prazo_dias, mal_id FROM manga_quests "
             "WHERE id = ? AND status = 'oferecida'", (quest_id,)
         ).fetchone()
         if not row:
             return None, "indisponivel"
-        discord_id, guild_id, prazo = row
+        discord_id, guild_id, prazo, mal_id = row
+
+        # mesmo mangá já aceito (outra oferta aberta, pedido da guilda...)
+        duplicada = conn.execute(
+            "SELECT 1 FROM manga_quests WHERE discord_id = ? AND guild_id = ? "
+            "AND mal_id = ? AND status = 'aceita' AND id != ?",
+            (discord_id, guild_id, mal_id, quest_id),
+        ).fetchone()
+        if duplicada:
+            return None, "duplicada"
 
         # limite de quests ativas (base + slot extra, lido na mesma transação)
         ativas = conn.execute(
@@ -343,15 +368,19 @@ def _abandonar_quest(discord_id: int, guild_id: int, quest_id: int) -> str | Non
         conn.close()
 
 
-def _verificar_quests() -> tuple[list[dict], list[dict]]:
+def _verificar_quests() -> tuple[list[dict], list[dict], list[dict]]:
     """
     Confere as quests de mangá aceitas (pessoais e da guilda):
       - 'completed' no snapshot (atualizado depois de aceitar e dentro do prazo): marca como
         completa e credita os flingers na mesma transação;
       - prazo estourado: marca como vencida.
-    Retorna (pagas, vencidas). Bloqueante: use asyncio.to_thread.
+    As pagas trazem mal_username, mal_id e tipo='manga' (usados pelo MAL Tracker para juntar a
+    recompensa ao card de "Completou" e pelo card de conclusão).
+    Retorna (pagas, vencidas, abandonadas). Bloqueante: use asyncio.to_thread.
+    Dropado depois de aceitar (e dentro do prazo): vira 'abandonada' sozinha (vale para
+    pessoal e guilda).
     """
-    pagas, vencidas = [], []
+    pagas, vencidas, abandonadas = [], [], []
     conn = sqlite3.connect(DB_PATH, timeout=10)
     try:
         quests = conn.execute(
@@ -368,12 +397,15 @@ def _verificar_quests() -> tuple[list[dict], list[dict]]:
                 (username, TIPO_MAL, int(mal_id)),
             ).fetchone()
 
-            completo, atualizado = False, None
+            completo, dropado, atualizado = False, False, None
             if row:
                 snapshot, atualizado = row
-                completo = _status_do_snapshot(snapshot) == "completed"
-                if completo and atualizado and aceita_em and atualizado < aceita_em:
-                    completo = False
+                status_lista = _status_do_snapshot(snapshot)
+                completo = status_lista == "completed"
+                dropado = status_lista == "dropped"
+                # ignora "completed"/"dropped" anteriores à entrada (aceite) do usuário
+                if atualizado and aceita_em and atualizado < aceita_em:
+                    completo = dropado = False
             no_prazo = not (expira_em and atualizado and atualizado > expira_em)
 
             if completo and no_prazo:
@@ -395,7 +427,22 @@ def _verificar_quests() -> tuple[list[dict], list[dict]]:
                     continue
                 conn.commit()
                 pagas.append({"discord_id": discord_id, "guild_id": guild_id,
-                              "titulo": titulo, "recompensa": recompensa, "origem": origem})
+                              "titulo": titulo, "recompensa": recompensa, "origem": origem,
+                              "mal_username": username, "mal_id": mal_id, "tipo": "manga"})
+
+            elif dropado and no_prazo:
+                # o item foi dropado depois de entrar: abandona sozinho, sem o usuário pedir
+                cur = conn.execute(
+                    "UPDATE manga_quests SET status = 'abandonada' "
+                    "WHERE id = ? AND status = 'aceita'",
+                    (qid,),
+                )
+                conn.commit()
+                if cur.rowcount == 1:
+                    abandonadas.append({"discord_id": discord_id, "guild_id": guild_id,
+                                        "titulo": titulo, "origem": origem,
+                                        "mal_username": username, "mal_id": mal_id,
+                                        "tipo": "manga", "evento": "abandonada"})
 
             elif expira_em and agora > expira_em:
                 cur = conn.execute(
@@ -407,7 +454,7 @@ def _verificar_quests() -> tuple[list[dict], list[dict]]:
                     vencidas.append({"discord_id": discord_id, "titulo": titulo})
     finally:
         conn.close()
-    return pagas, vencidas
+    return pagas, vencidas, abandonadas
 
 
 # ------------------------------ EMBEDS ---------------------------------
@@ -422,36 +469,6 @@ def _embed_oferta(manga: dict, volumes: int, recompensa: int, prazo: int,
                               mods=mods)
 
 
-def _paginas_mural(rows: list[tuple], por_pagina: int = 8) -> list[discord.Embed]:
-    """Monta as páginas do mural (uma embed por página), em layout limpo, sem emotes."""
-    if not rows:
-        return [discord.Embed(
-            title="Mural de quests de mangá",
-            description="Nenhuma quest de mangá ativa neste servidor.",
-            color=COR_EMBED
-        )]
-
-    paginas = []
-    total_paginas = math.ceil(len(rows) / por_pagina)
-    for i in range(total_paginas):
-        blocos = []
-        for n, (discord_id, titulo, mal_id, recompensa, expira_em) in enumerate(
-            rows[i * por_pagina:(i + 1) * por_pagina], start=i * por_pagina + 1
-        ):
-            titulo = titulo.replace("[", "(").replace("]", ")")
-            valor = f"{recompensa:,}".replace(",", ".")
-            blocos.append(
-                f"<@{discord_id}> - [{titulo}](https://myanimelist.net/manga/{mal_id})\n"
-                f"{valor} flingers · {_fmt_dias_restantes(expira_em)}"
-            )
-        embed = discord.Embed(
-            title="Mural de quests de mangá", description="\n\n".join(blocos), color=COR_EMBED
-        )
-        embed.set_footer(text=f"Página {i + 1}/{total_paginas} · {len(rows)} quest(s) ativa(s)")
-        paginas.append(embed)
-    return paginas
-
-
 # -------------------------------- VIEWS --------------------------------
 class MangaQuestView(discord.ui.LayoutView):
     """
@@ -464,7 +481,8 @@ class MangaQuestView(discord.ui.LayoutView):
 
     `ctx`: usuario, formato, min_vols, max_vols, genero, decada, ids, ultima, filtros,
     custo_filtros, mods (modificadores vigentes quando a oferta foi criada) e
-    oferecidos (mal_ids já mostrados nesta oferta, para não repetir).
+    oferecidos (mal_ids a não repetir: os já mostrados nesta oferta e os mangás que o
+    usuário já tem em quests ativas).
     """
 
     def __init__(self, cog: "MangaQuestCog", quest_id: int, discord_id: int,
@@ -543,6 +561,13 @@ class MangaQuestView(discord.ui.LayoutView):
         if await self._bloqueado(interaction):
             return
         expira, motivo = await asyncio.to_thread(_aceitar_quest, self.quest_id)
+        if expira is None and motivo == "duplicada":
+            await interaction.response.send_message(
+                "📖 Você já tem uma quest ativa com esse mangá. "
+                "Recuse esta oferta ou use o reroll para trocar.",
+                ephemeral=True
+            )
+            return
         if expira is None and motivo == "limite":
             limite = await asyncio.to_thread(_max_quests_manga, self.discord_id, self.guild_id)
             await interaction.response.send_message(
@@ -678,42 +703,15 @@ class MangaComprarCooldownView(discord.ui.View):
         self.stop()
         if resultado == "ok":
             texto = (f"✅ Espera paga (−{CUSTO_COMPRAR_COOLDOWN} flingers)! "
-                     "Já pode usar `/manga_aleatorio` de novo.")
+                     "Já pode usar `/quest_manga` de novo.")
         else:
-            texto = "Você já pode pedir uma nova quest com `/manga_aleatorio`. Nada foi cobrado."
+            texto = "Você já pode pedir uma nova quest com `/quest_manga`. Nada foi cobrado."
         await interaction.response.edit_message(content=texto, view=None)
 
     async def on_timeout(self):
         if self.interaction:
             try:
                 await self.interaction.edit_original_response(view=None)
-            except discord.HTTPException:
-                pass
-
-
-class MangaMuralView(discord.ui.View):
-    def __init__(self, paginas: list[discord.Embed]):
-        super().__init__(timeout=120)
-        self.paginas = paginas
-        self.indice = 0
-        self.message: discord.Message | None = None
-
-    async def _ir_para(self, interaction: discord.Interaction, novo: int):
-        self.indice = novo % len(self.paginas)
-        await interaction.response.edit_message(embed=self.paginas[self.indice], view=self)
-
-    @discord.ui.button(label="Anterior", style=discord.ButtonStyle.secondary, emoji="◀️")
-    async def anterior(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._ir_para(interaction, self.indice - 1)
-
-    @discord.ui.button(label="Próxima", style=discord.ButtonStyle.secondary, emoji="▶️")
-    async def proxima(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._ir_para(interaction, self.indice + 1)
-
-    async def on_timeout(self):
-        if self.message:
-            try:
-                await self.message.edit(view=None)
             except discord.HTTPException:
                 pass
 
@@ -725,6 +723,7 @@ class MangaQuestCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.util = MangaUtils(bot)
+        self.cards = CardsConclusao(bot)         # card de conclusão (cogs/utils/conclusao_utils.py)
         self._lock_verificacao = asyncio.Lock()
 
     async def cog_load(self):
@@ -737,7 +736,9 @@ class MangaQuestCog(commands.Cog):
 
     # ---- Verificação das quests ----
     # Roda logo depois de cada ciclo do MAL Tracker (evento "mal_ciclo_concluido"), com
-    # rede de segurança a cada INTERVALO_FALLBACK_MIN.
+    # rede de segurança a cada INTERVALO_FALLBACK_MIN. O MAL Tracker também chama
+    # `conferir_quests` ANTES de montar os cards, para juntar a recompensa ao card de
+    # "Completou"; o que sobrar sem card passa por `anunciar_pagas`.
     @commands.Cog.listener("on_mal_ciclo_concluido")
     async def _apos_ciclo_mal(self):
         await self._rodar_verificacao()
@@ -751,15 +752,26 @@ class MangaQuestCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def _rodar_verificacao(self):
-        async with self._lock_verificacao:
-            await self._verificar_e_avisar()
+        pagas = await self.conferir_quests()
+        await self.anunciar_pagas(pagas)
 
-    async def _verificar_e_avisar(self):
+    async def conferir_quests(self) -> list[dict]:
+        """
+        Confere e paga as quests de mangá concluídas (com DM), mas NÃO anuncia no canal: devolve
+        as pagas para quem chamou decidir onde mostrar (o MAL Tracker junta ao card de
+        "Completou"; o que não for exibido lá vai para `anunciar_pagas`).
+        """
+        # lock: evita duas conferências ao mesmo tempo (tracker + evento + rede de segurança)
+        async with self._lock_verificacao:
+            return await self._conferir()
+
+    async def _conferir(self) -> list[dict]:
+        """Paga as quests concluídas, avisa por DM e devolve as pagas (sem anunciar no canal)."""
         try:
-            pagas, vencidas = await asyncio.to_thread(_verificar_quests)
+            pagas, vencidas, abandonadas = await asyncio.to_thread(_verificar_quests)
         except Exception as e:
             print(f"[MangaQuest] Erro na verificação: {e}")
-            return
+            return []
         for q in pagas:
             print(f"[MangaQuest] {q['discord_id']} completou '{q['titulo']}' (+{q['recompensa']})")
             await self.util.dm(
@@ -767,13 +779,6 @@ class MangaQuestCog(commands.Cog):
                 f"🎉 **Quest concluída!** Você leu **{q['titulo']}** "
                 f"e ganhou **{q['recompensa']}** flingers."
             )
-            if q["origem"] == "guilda":
-                aviso = (f"🏛️ <@{q['discord_id']}> concluiu o pedido da guilda de mangá "
-                         f"**{q['titulo']}** e ganhou **{q['recompensa']}** flingers!")
-            else:
-                aviso = (f"🎉 <@{q['discord_id']}> concluiu a quest de mangá **{q['titulo']}** "
-                         f"e ganhou **{q['recompensa']}** flingers!")
-            await self.util.avisar_canal(q["guild_id"], aviso)
         for q in vencidas:
             print(f"[MangaQuest] {q['discord_id']} perdeu o prazo de '{q['titulo']}'")
             await self.util.dm(
@@ -781,6 +786,19 @@ class MangaQuestCog(commands.Cog):
                 f"⌛ O prazo da quest de mangá **{q['titulo']}** acabou. Você já pode aceitar "
                 f"outra quando o limite de 12h entre pedidos permitir."
             )
+        for q in abandonadas:
+            print(f"[Abandono] {q['discord_id']} dropou '{q['titulo']}' ({q['origem']}): abandonada automaticamente")
+            await self.util.dm(q["discord_id"], texto_abandono(q))
+        # a lista traz também os eventos "abandonada" (campo `evento`): o MAL Tracker usa
+        # para mostrar o emoji da origem no card de "Dropou"; anunciar_pagas ignora eles
+        return pagas + abandonadas
+
+    async def anunciar_pagas(self, pagas: list[dict]):
+        """Anuncia no canal (card próprio) as quests pagas que não foram juntadas a outro card."""
+        for q in pagas:
+            if q.get("evento", "paga") != "paga":
+                continue  # abandono não tem card de conclusão
+            await self.cards.anunciar(q, self.util.avisar_canal)
 
     # ---- Sorteio com década ----
     async def _sortear(self, ids: list[int], formato: str, min_vols: int, max_vols: int,
@@ -797,8 +815,14 @@ class MangaQuestCog(commands.Cog):
     async def _autocomplete_usuario(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        nomes = await asyncio.to_thread(_buscar_usernames, current, interaction.guild_id)
-        return [app_commands.Choice(name=n, value=n) for n in nomes]
+        """Sugere primeiro as contas vinculadas ao próprio Discord; sem vínculo, as do servidor."""
+        nomes = await asyncio.to_thread(_contas_do_discord, interaction.user.id, interaction.guild_id)
+        if not nomes:
+            nomes = await asyncio.to_thread(_buscar_usernames, current, interaction.guild_id)
+        return [
+            app_commands.Choice(name=n[:100], value=n)
+            for n in nomes if current.lower() in n.lower()
+        ][:25]
 
     async def _autocomplete_quest(
         self, interaction: discord.Interaction, current: str
@@ -810,17 +834,17 @@ class MangaQuestCog(commands.Cog):
             if current.lower() in titulo.lower()
         ][:25]
 
-    # ---- /manga_aleatorio ----
+    # ---- /quest_manga ----
     @app_commands.command(
-        name="manga_aleatorio",
+        name="quest_manga",
         description="Receba uma quest de mangá e ganhe flingers ao completá-lo (1 pedido a cada 12h)."
     )
     @app_commands.describe(
-        usuario="Seu usuário do MAL (o mesmo do /mal_entrar)",
         formato="Formato do mangá",
         duracao="Quantidade de volumes (só para mangá, não para one-shot)",
         genero=f"Filtrar por gênero (+{CUSTO_FILTRO_GENERO} flingers)",
         decada=f"Filtrar pela década de estreia (+{CUSTO_FILTRO_DECADA} flingers)",
+        usuario="Conta do MAL/AniList (opcional: usa a que você vinculou no /mal_entrar)",
     )
     @app_commands.choices(
         formato=[
@@ -839,14 +863,14 @@ class MangaQuestCog(commands.Cog):
     @app_commands.autocomplete(usuario=_autocomplete_usuario)
     @app_commands.guild_only()
     @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
-    async def manga_aleatorio(
+    async def quest_manga(
         self,
         interaction: discord.Interaction,
-        usuario: str,
         formato: app_commands.Choice[str],
         duracao: app_commands.Choice[str] | None = None,
         genero: app_commands.Choice[str] | None = None,
         decada: app_commands.Choice[str] | None = None,
+        usuario: str | None = None,
     ):
         discord_id = interaction.user.id
         guild_id = interaction.guild_id
@@ -890,6 +914,12 @@ class MangaQuestCog(commands.Cog):
             )
             return
 
+        # conta do MAL/AniList: a vinculada ao Discord, ou a informada (se for sua ou sem dono)
+        usuario, erro = await asyncio.to_thread(_resolver_conta, discord_id, guild_id, usuario)
+        if erro:
+            await interaction.response.send_message(erro, ephemeral=True)
+            return
+
         if not await asyncio.to_thread(_mal_registrado_no_servidor, usuario, guild_id):
             await interaction.response.send_message(
                 f"❌ **{usuario}** não está registrado neste servidor. Use o `/mal_entrar`.",
@@ -920,6 +950,9 @@ class MangaQuestCog(commands.Cog):
         # modificadores vigentes (gênero da semana + década sazonal do servidor)
         mods = await asyncio.to_thread(obter_modificadores, guild_id)
 
+        # mangás que o usuário já tem em quest aceita (qualquer origem): não podem ser sorteados
+        ativos = await asyncio.to_thread(_mal_ids_ativos, discord_id, guild_id)
+
         try:
             if formato.value == "MANGA":
                 min_vols, max_vols = DURACOES_MANGA[duracao.value]
@@ -929,6 +962,7 @@ class MangaQuestCog(commands.Cog):
                 ids, formato.value, min_vols, max_vols,
                 genero.value if genero else None,
                 decada.value if decada else None,
+                excluir=ativos,
                 mods=mods,
             )
         except Exception as e:
@@ -984,15 +1018,16 @@ class MangaQuestCog(commands.Cog):
             "filtros": filtros,
             "custo_filtros": custo,
             "mods": mods,
-            "oferecidos": [manga["idMal"]],
+            # já em quest ativa + o mangá desta oferta: o reroll não repete nenhum deles
+            "oferecidos": ativos + [manga["idMal"]],
         }
         view = MangaQuestView(self, quest_id, discord_id, guild_id, dados, ctx)
         view.message = await interaction.followup.send(
             view=view, wait=True, **_anexos(BANNER_QUEST_MANGA, dados)
         )
 
-    @manga_aleatorio.error
-    async def manga_aleatorio_error(
+    @quest_manga.error
+    async def quest_manga_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ):
         if isinstance(error, app_commands.CommandOnCooldown):
@@ -1002,53 +1037,6 @@ class MangaQuestCog(commands.Cog):
             )
         else:
             raise error
-
-    # ---- /manga_quests ----
-    @app_commands.command(
-        name="manga_quests",
-        description="Mostra suas quests de mangá ativas e quando poderá pedir outra."
-    )
-    @app_commands.guild_only()
-    async def manga_quests(self, interaction: discord.Interaction):
-        ativas = await asyncio.to_thread(_quests_ativas, interaction.user.id, interaction.guild_id)
-        restante = await asyncio.to_thread(_segundos_ate_liberar, interaction.user.id, interaction.guild_id)
-        limite = await asyncio.to_thread(_max_quests_manga, interaction.user.id, interaction.guild_id)
-
-        embed = discord.Embed(title="📖 Suas quests de mangá", color=COR_EMBED)
-        if ativas:
-            for _, titulo, mal_id, recompensa, expira_em, origem in ativas:
-                venc = ""
-                if expira_em:
-                    venc = f"\n⏳ Vence <t:{int(datetime.fromisoformat(expira_em).timestamp())}:R>"
-                tag = "🏛️ Pedido da guilda • " if origem == "guilda" else ""
-                embed.add_field(
-                    name=titulo,
-                    value=f"{tag}🏆 {recompensa} flingers • "
-                          f"[MAL](https://myanimelist.net/manga/{mal_id}){venc}",
-                    inline=False
-                )
-            embed.description = f"{len(ativas)}/{limite} quests ativas."
-        else:
-            embed.description = "Nenhuma quest de mangá ativa."
-
-        raids = await asyncio.to_thread(_raids_ativas_manga, interaction.user.id, interaction.guild_id)
-        for titulo, mal_id, recompensa, expira_em in raids:
-            embed.add_field(
-                name=titulo,
-                value=f"⚔️ Raid • 🏆 {recompensa} flingers • "
-                      f"[MAL](https://myanimelist.net/manga/{mal_id}){_fmt_venc(expira_em)}",
-                inline=False
-            )
-
-        if restante > 0:
-            embed.add_field(
-                name="Próximo pedido",
-                value=f"<t:{int(time.time()) + restante}:R>",
-                inline=False
-            )
-        else:
-            embed.set_footer(text="Você já pode pedir uma nova quest com /manga_aleatorio.")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     # ---- /manga_abandonar ----
     @app_commands.command(
@@ -1099,28 +1087,10 @@ class MangaQuestCog(commands.Cog):
         if restante > 0:
             extra = f"Você poderá pedir outra <t:{int(time.time()) + restante}:R>."
         else:
-            extra = "Você já pode pedir outra com `/manga_aleatorio`."
+            extra = "Você já pode pedir outra com `/quest_manga`."
         await interaction.response.send_message(
             f"🏳️ Quest **{titulo}** abandonada. {extra}", ephemeral=True
         )
-
-    # ---- /manga_mural ----
-    @app_commands.command(
-        name="manga_mural",
-        description="Mostra as quests de mangá ativas de todos neste servidor."
-    )
-    @app_commands.guild_only()
-    async def manga_mural(self, interaction: discord.Interaction):
-        rows = await asyncio.to_thread(_quests_do_servidor, interaction.guild_id)
-        paginas = _paginas_mural(rows)
-
-        if len(paginas) == 1:
-            await interaction.response.send_message(embed=paginas[0])
-            return
-
-        view = MangaMuralView(paginas)
-        await interaction.response.send_message(embed=paginas[0], view=view)
-        view.message = await interaction.original_response()
 
 
 async def setup(bot: commands.Bot):

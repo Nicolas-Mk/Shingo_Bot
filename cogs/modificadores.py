@@ -1,6 +1,6 @@
 """
 Comandos dos modificadores de sorteio:
-  - /modificadores            : mostra o gênero da semana e a década sazonal do servidor
+  - /modificadores            : mostra o gênero e o tema da semana e a década sazonal do servidor
   - /config_decada_sazonal    : [Admin/staff] define ou remove a década sazonal
 A lógica fica em cogs/utils/modificadores.py.
 """
@@ -15,10 +15,12 @@ from cogs.utils.modificadores import (
     DECADAS,
     MULT_DECADA_SAZONAL,
     MULT_GENERO_SEMANA,
+    MULT_TEMA_SEMANA,
     ROTULO_GENERO,
     definir_decada_sazonal,
     inicio_proxima_semana,
     obter_modificadores,
+    rotulo_tema,
 )
 
 OPCOES_DECADA = [
@@ -27,14 +29,14 @@ OPCOES_DECADA = [
 
 
 class ModificadoresCog(commands.Cog):
-    """Modificadores semanais (gênero aleatório) e sazonais (década da staff)."""
+    """Modificadores semanais (gênero e tema aleatórios) e sazonais (década da staff)."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
     @app_commands.command(
         name="modificadores",
-        description="Mostra o gênero da semana e a década sazonal que têm mais chance nos sorteios."
+        description="Mostra o gênero, o tema e a década sazonal que têm mais chance nos sorteios."
     )
     @app_commands.guild_only()
     async def modificadores(self, interaction: discord.Interaction):
@@ -48,6 +50,14 @@ class ModificadoresCog(commands.Cog):
                   f"×{MULT_GENERO_SEMANA:g} de chance\nTroca <t:{troca}:R>",
             inline=False,
         )
+        # mods.tema é None se a lista de tags do AniList não pôde ser carregada
+        if mods.tema:
+            embed.add_field(
+                name="🧩 Tema da semana",
+                value=f"**{rotulo_tema(mods.tema)}** · "
+                      f"×{MULT_TEMA_SEMANA:g} de chance\nTroca <t:{troca}:R>",
+                inline=False,
+            )
         if mods.decada:
             sazonal = f"**{DECADAS[mods.decada][0]}** · ×{MULT_DECADA_SAZONAL:g} de chance"
         else:
@@ -55,7 +65,7 @@ class ModificadoresCog(commands.Cog):
         embed.add_field(name="🍂 Década sazonal", value=sazonal, inline=False)
         embed.set_footer(
             text="Vale para quests de anime/mangá e pedidos da guilda. "
-                 "Se um título cumprir os dois, os bônus se multiplicam."
+                 "Se um título cumprir mais de um, os bônus se multiplicam."
         )
         await interaction.response.send_message(embed=embed)
 

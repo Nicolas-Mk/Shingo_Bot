@@ -22,22 +22,35 @@ MIN_ANIMES_ESTUDIO: int = 10     # mínimo de animes DISTINTOS avaliados pelo se
 TOP_ESTUDIOS_SIZE: int = 50      # quantos estúdios compõem o ranking
 PAGE_SIZE: int = 10              # estúdios por página
 
+# ── Ajuste de confiança (média bayesiana) ───────────────────────────────────
+# Só é aplicado em servidores com pelo menos MIN_USUARIOS_AJUSTE usuários monitorados.
+# Abaixo disso o ranking usa a média simples (com poucos usuários o ajuste pioraria o resultado).
+MIN_USUARIOS_AJUSTE: int = 15
+K_NOTAS: int = 30      # com 30 notas, o estúdio já tem 50% de confiança nesse fator
+K_MEMBROS: int = 3     # com 3 membros, o estúdio já tem 50% de confiança nesse fator
+
 MEDALHAS = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+
+def usa_ajuste(num_usuarios: int) -> bool:
+    """True se o servidor tem usuários suficientes para usar a média ajustada."""
+    return num_usuarios >= MIN_USUARIOS_AJUSTE
+
 
 # ──────────────────────────────────────────────
 #  Persistência — estúdios
 # ──────────────────────────────────────────────
 
 def carregar_animes_sem_estudio() -> list[str]:
-    """item_ids de anime presentes em mal_snapshots que ainda não foram consultados."""
+    """item_ids de anime presentes em mal_snapshots cujos estúdios ainda não foram consultados."""
     with sqlite3.connect("usuarios.db") as conn:
         c = conn.cursor()
         c.execute(
             """
             SELECT DISTINCT s.item_id
             FROM mal_snapshots s
-            LEFT JOIN mal_anime_estudios_sync y ON y.anime_id = s.item_id
-            WHERE s.tipo = 'anime' AND y.anime_id IS NULL
+            LEFT JOIN mal_anime_info i ON i.anime_id = s.item_id
+            WHERE s.tipo = 'anime' AND i.estudios_sync_em IS NULL
             """
         )
         return [r[0] for r in c.fetchall()]
@@ -55,20 +68,33 @@ def salvar_estudios_anime(anime_id: str, estudios: list[tuple[int, str]]):
             "INSERT OR IGNORE INTO mal_anime_estudios (anime_id, estudio_id) VALUES (?, ?)",
             [(anime_id, est_id) for est_id, _ in estudios],
         )
+        # UPSERT: preserva o ano e o anilist_sync_em que já estejam na linha
         conn.execute(
-            "INSERT OR REPLACE INTO mal_anime_estudios_sync (anime_id, sync_em) VALUES (?, ?)",
+            "INSERT INTO mal_anime_info (anime_id, estudios_sync_em) VALUES (?, ?) "
+            "ON CONFLICT(anime_id) DO UPDATE SET estudios_sync_em = excluded.estudios_sync_em",
             (anime_id, datetime.now(timezone.utc).isoformat()),
         )
         conn.commit()
 
-
 def ranking_estudios(usernames: list[str]) -> list[tuple]:
     """
-    Retorna até TOP_ESTUDIOS_SIZE tuplas (nome, media, qtd_animes, qtd_membros, qtd_notas),
-    ordenadas pela média (desempate: mais notas primeiro).
+    Retorna até TOP_ESTUDIOS_SIZE tuplas
+    (nome, nota, qtd_animes, qtd_membros, qtd_notas, media_real).
 
-    Média = de todas as notas dadas pelos usernames a animes do estúdio (cada nota pesa
-    igual). Só conta nota > 0 (no MAL, 0 = sem nota), em qualquer status da lista.
+    Média real = de todas as notas dadas pelos usernames a animes do estúdio (cada nota
+    pesa igual). Só conta nota > 0 (no MAL, 0 = sem nota), em qualquer status da lista.
+
+    Dois modos, conforme o tamanho do servidor (len(usernames)):
+
+      - >= MIN_USUARIOS_AJUSTE usuários: média bayesiana. A nota do estúdio é puxada
+        para a média global do servidor, e quanto mais notas E membros distintos ele
+        tiver, menos é puxada:
+            confiança = notas/(notas+K_NOTAS) * membros/(membros+K_MEMBROS)
+            nota      = média_global + (média_estúdio - média_global) * confiança
+        Ordena pela nota ajustada (desempate: mais notas, depois mais membros).
+
+      - < MIN_USUARIOS_AJUSTE usuários: média simples (nota == media_real).
+        Ordena pela média (desempate: mais notas primeiro).
 
     Um estúdio só entra se tiver, ao mesmo tempo:
       - >= MIN_ANIMES_ESTUDIO animes distintos com nota do servidor
@@ -80,7 +106,7 @@ def ranking_estudios(usernames: list[str]) -> list[tuple]:
     ph = ",".join("?" * len(usernames))
     score = "CAST(json_extract(m.snapshot, '$.score') AS REAL)"
 
-    sql = f"""
+    sql_estudios = f"""
         SELECT e.nome,
                AVG({score})               AS media,
                COUNT(DISTINCT m.item_id)  AS animes,
@@ -92,14 +118,40 @@ def ranking_estudios(usernames: list[str]) -> list[tuple]:
         WHERE m.tipo = 'anime' AND m.username IN ({ph}) AND {score} > 0
         GROUP BY e.id
         HAVING animes >= ? AND membros >= ?
-        ORDER BY media DESC, notas DESC
-        LIMIT ?
     """
+    sql_global = f"""
+        SELECT AVG({score})
+        FROM mal_snapshots m
+        WHERE m.tipo = 'anime' AND m.username IN ({ph}) AND {score} > 0
+    """
+
+    ajustar = usa_ajuste(len(usernames))
 
     with sqlite3.connect("usuarios.db") as conn:
         c = conn.cursor()
-        c.execute(sql, (*usernames, MIN_ANIMES_ESTUDIO, MIN_MEMBROS_ESTUDIO, TOP_ESTUDIOS_SIZE))
-        return c.fetchall()
+
+        media_global = None
+        if ajustar:
+            c.execute(sql_global, tuple(usernames))
+            media_global = c.fetchone()[0]
+            if media_global is None:
+                return []
+
+        c.execute(sql_estudios, (*usernames, MIN_ANIMES_ESTUDIO, MIN_MEMBROS_ESTUDIO))
+        rows = c.fetchall()
+
+    resultado = []
+    for nome, media, animes, membros, notas in rows:
+        if ajustar:
+            confianca = (notas / (notas + K_NOTAS)) * (membros / (membros + K_MEMBROS))
+            nota = media_global + (media - media_global) * confianca
+        else:
+            nota = media
+        resultado.append((nome, nota, animes, membros, notas, media))
+
+    # nota (ajustada ou simples) desc; desempate: mais notas, depois mais membros
+    resultado.sort(key=lambda r: (r[1], r[4], r[3]), reverse=True)
+    return resultado[:TOP_ESTUDIOS_SIZE]
 
 
 # ──────────────────────────────────────────────
@@ -183,12 +235,16 @@ def build_embed_estudios(
     agora = datetime.now(BRASILIA).strftime("%d/%m/%Y %H:%M")
     start = page * PAGE_SIZE
     itens = ranking[start:start + PAGE_SIZE]
+    ajustado = usa_ajuste(num_usuarios)
 
     linhas = []
-    for pos, (nome, media, animes, membros, notas) in enumerate(itens, start=start + 1):
+    for pos, (nome, nota, animes, membros, notas, media_real) in enumerate(itens, start=start + 1):
         marca = MEDALHAS.get(pos, f"`#{pos}`")
+        titulo = f"{marca} **{nome}** — **{nota:.2f}/10**"
+        if ajustado:
+            titulo += f" *(média real {media_real:.2f})*"
         linhas.append(
-            f"{marca} **{nome}** — **{media:.2f}/10**\n"
+            f"{titulo}\n"
             f"　{animes} animes · {membros} membros · {notas} notas"
         )
 
@@ -201,6 +257,8 @@ def build_embed_estudios(
         f"Página {page + 1}/{total_pages} · mín. {MIN_ANIMES_ESTUDIO} animes e "
         f"{MIN_MEMBROS_ESTUDIO} membros por estúdio"
     )
+    if ajustado:
+        rodape += " · nota ajustada pela quantidade de notas e membros"
     if pendentes:
         rodape += f" · {pendentes} anime(s) ainda sem estúdio"
     embed.set_footer(text=rodape)
