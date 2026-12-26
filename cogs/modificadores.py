@@ -1,6 +1,6 @@
 """
 Comandos dos modificadores de sorteio:
-  - /modificadores            : mostra o gênero e o tema da semana e a década sazonal do servidor
+  - /modificadores            : mostra o gênero e os temas da semana e a década sazonal do servidor
   - /config_decada_sazonal    : [Admin/staff] define ou remove a década sazonal
 A lógica fica em cogs/utils/modificadores.py.
 """
@@ -17,6 +17,7 @@ from cogs.utils.modificadores import (
     MULT_GENERO_SEMANA,
     MULT_TEMA_SEMANA,
     ROTULO_GENERO,
+    TEMAS_GERAIS,
     definir_decada_sazonal,
     inicio_proxima_semana,
     obter_modificadores,
@@ -29,14 +30,14 @@ OPCOES_DECADA = [
 
 
 class ModificadoresCog(commands.Cog):
-    """Modificadores semanais (gênero e tema aleatórios) e sazonais (década da staff)."""
+    """Modificadores semanais (gênero e temas aleatórios) e sazonais (década da staff)."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
     @app_commands.command(
         name="modificadores",
-        description="Mostra o gênero, o tema e a década sazonal que têm mais chance nos sorteios."
+        description="Mostra o gênero, os temas e a década sazonal que têm mais chance nos sorteios."
     )
     @app_commands.guild_only()
     async def modificadores(self, interaction: discord.Interaction):
@@ -50,12 +51,16 @@ class ModificadoresCog(commands.Cog):
                   f"×{MULT_GENERO_SEMANA:g} de chance\nTroca <t:{troca}:R>",
             inline=False,
         )
-        # mods.tema é None se a lista de tags do AniList não pôde ser carregada
-        if mods.tema:
+        # mods.temas fica vazio se a lista de tags do AniList não pôde ser carregada
+        if mods.temas:
+            gerais = [rotulo_tema(t) for t in mods.temas if t in TEMAS_GERAIS]
+            especificos = [rotulo_tema(t) for t in mods.temas if t not in TEMAS_GERAIS]
+            linhas = [f"{nome}: **{'** · **'.join(grupo)}**"
+                      for nome, grupo in (("Gerais", gerais), ("Específicos", especificos)) if grupo]
             embed.add_field(
-                name="🧩 Tema da semana",
-                value=f"**{rotulo_tema(mods.tema)}** · "
-                      f"×{MULT_TEMA_SEMANA:g} de chance\nTroca <t:{troca}:R>",
+                name="🧩 Temas da semana",
+                value="\n".join(linhas)
+                      + f"\n×{MULT_TEMA_SEMANA:g} de chance para títulos com pelo menos um deles\nTroca <t:{troca}:R>",
                 inline=False,
             )
         if mods.decada:

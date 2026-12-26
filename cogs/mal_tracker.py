@@ -1,8 +1,10 @@
 import os
 import json
-import sqlite3
 import asyncio
-import traceback
+import time
+import re
+import html
+import unicodedata
 import aiohttp
 from io import BytesIO
 from datetime import datetime, timezone, timedelta
@@ -19,6 +21,25 @@ from cogs.mal_visual import (
 )
 from cogs.mal_easter_eggs import EasterEggManager, EventoEasterEgg
 from cogs.utils.conclusao_utils import ROTULO_CARD_ABANDONO
+from database.mal_repo import (
+    ProgressoUpsert, carregar_avatar, carregar_capa, carregar_cards_pendentes, carregar_estado_sync,
+    carregar_filtros, carregar_fonte, carregar_progresso_mensal, carregar_snapshots,
+    carregar_todos_usuarios, carregar_usuarios, conectar_mu, conta_do_discord, criar_baseline_progresso,
+    descartar_cards_vencidos, dono_da_conta, enfileirar_cards, fonte_cadastrada, guilds_do_usuario,
+    marcar_sync_concluido, registrar_verificacao, remover_cards_pendentes, remover_itens,
+    salvar_avatar, salvar_capa, salvar_progresso_mensal_em_lote, salvar_snapshots_em_lote,
+    salvar_usuario, trocar_dono,
+)
+from utils.erros import erros
+from utils.mal_api import mal_get
+from utils.mal_comum import (
+    BRASILIA, FONTE_ANILIST, FONTE_MAL, ROTULOS_ANIME, ROTULOS_MANGA, STATUS_ANIME, STATUS_MANGA,
+    TODOS_STATUS_ANIME, TODOS_STATUS_MANGA, nome_fonte, url_perfil,
+)
+from views.mal_views import (
+    MalEntradaView, MalFiltroToggleConfirmView, MalFiltrosView, MalListaView,
+    MalRelatorioConfirmView, MalSairConfirmView, MalStatusView,
+)
 
 # ══════════════════════════════════════════════
 #  ⚙️  CONFIGURAÇÕES — edite aqui
@@ -35,6 +56,21 @@ LIMITE_PAGINA: int = 100
 # Itens conferidos pelo comando /mal_corrigir (últimas atualizações do usuário,
 # usadas para achar itens que foram removidos da lista).
 LIMITE_CORRECAO: int = 100
+
+# Folga ao decidir se um item novo é posterior à última verificação do usuário.
+FOLGA_VERIFICACAO = timedelta(minutes=5)
+
+# Pausa entre um usuário e outro da mesma fonte no ciclo (segundos). As fontes rodam em
+# paralelo; dentro de cada uma é um usuário por vez, para respeitar o limite da API.
+PAUSA_USUARIO: float = 0.3
+
+# Espera por resposta do MAL (segundos). No ciclo é curta: o normal é 0,3 s, e às vezes a API
+# deixa uma requisição pendurada, o que seguraria a fila toda. Páginas do sync completo são maiores.
+TIMEOUT_MAL_CICLO: int = 12
+TIMEOUT_MAL_SYNC: int = 45
+
+# Maior espera aceita quando o AniList responde 429 (ele informa quanto esperar, até 1 min).
+ESPERA_MAX_ANILIST: int = 65
 
 # Pausa entre páginas na sincronização completa (segundos)
 PAUSA_PAGINACAO: float = 180.0  # 5 minutos (MyAnimeList)
@@ -81,12 +117,8 @@ COG_ANUNCIANTE: dict[tuple[str, bool], str] = {
 # ══════════════════════════════════════════════
 
 MAL_API_BASE = "https://api.myanimelist.net/v2"
-BRASILIA     = timezone(timedelta(hours=-3))
 
 # ── AniList ───────────────────────────────────
-FONTE_MAL     = "mal"
-FONTE_ANILIST = "anilist"
-
 ANILIST_URL        = "https://graphql.anilist.co"
 ANILIST_POR_PAGINA = 50  # máximo permitido por página pela API do AniList
 
@@ -114,523 +146,18 @@ query ($name: String, $type: MediaType, $page: Int, $perPage: Int) {
 }
 """
 
-TODOS_STATUS_ANIME = ["watching", "completed", "on_hold", "dropped", "plan_to_watch"]
-TODOS_STATUS_MANGA = ["reading",  "completed", "on_hold", "dropped", "plan_to_read"]
-
-STATUS_ANIME = {
-    "watching":      ("watching", "Assistindo"),
-    "completed":     ("completed", "Completou"),
-    "on_hold":       ("on_hold",  "Pausou"),
-    "dropped":       ("dropped",  "Dropou"),
-    "plan_to_watch": ("plan",     "Planeja assistir"),
-}
-
-STATUS_MANGA = {
-    "reading":      ("reading",  "Lendo"),
-    "completed":    ("completed", "Completou"),
-    "on_hold":      ("on_hold",  "Pausou"),
-    "dropped":      ("dropped",  "Dropou"),
-    "plan_to_read": ("plan",     "Planeja ler"),
-}
-
-ROTULOS_ANIME = {
-    "watching":      "Assistindo",
-    "completed":     "Completou",
-    "on_hold":       "Em pausa",
-    "dropped":       "Dropou",
-    "plan_to_watch": "Planeja assistir",
-}
-
-ROTULOS_MANGA = {
-    "reading":      "Lendo",
-    "completed":    "Completou",
-    "on_hold":      "Em pausa",
-    "dropped":      "Dropou",
-    "plan_to_read": "Planeja ler",
-}
-
-# ──────────────────────────────────────────────
-#  Persistência — usuários
-# ──────────────────────────────────────────────
-
-def carregar_usuarios(guild_id: int) -> list[str]:
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT username FROM mal_usuarios WHERE guild_id = ?", (guild_id,))
-        rows = c.fetchall()
-    return [r[0] for r in rows]
-
-
-def carregar_todos_usuarios() -> list[str]:
-    """Retorna lista deduplicada de todos os usernames monitorados em qualquer guild."""
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT DISTINCT username FROM mal_usuarios")
-        rows = c.fetchall()
-    return [r[0] for r in rows]
-
-
-def salvar_usuario(
-    guild_id: int,
-    username: str,
-    fonte: str = FONTE_MAL,
-    discord_id: int | None = None,
-):
-    with sqlite3.connect("usuarios.db") as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO mal_usuarios (guild_id, username, fonte, discord) "
-            "VALUES (?, ?, ?, ?)",
-            (guild_id, username, fonte, discord_id)
-        )
-        conn.commit()
-
-def fonte_cadastrada(username: str) -> str | None:
-    """
-    Retorna a fonte ('mal' ou 'anilist') com que o username foi cadastrado em
-    qualquer guild (comparação case-insensitive), ou None se ainda não existe.
-    """
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT fonte FROM mal_usuarios WHERE LOWER(username) = LOWER(?) LIMIT 1",
-            (username,)
-        )
-        row = c.fetchone()
-    return row[0] if row else None
-
-
-def carregar_fonte(username: str) -> str:
-    """Fonte do usuário; assume 'mal' se ele não estiver cadastrado."""
-    return fonte_cadastrada(username) or FONTE_MAL
-
-
-NOMES_FONTE = {FONTE_MAL: "MyAnimeList", FONTE_ANILIST: "AniList"}
-
-
-def nome_fonte(fonte: str) -> str:
-    """Nome de exibição da fonte ('MyAnimeList' / 'AniList')."""
-    return NOMES_FONTE.get(fonte, "MyAnimeList")
-
-
-def url_perfil(username: str, fonte: str) -> str:
-    """Link do perfil público do usuário na plataforma correta."""
-    if fonte == FONTE_ANILIST:
-        return f"https://anilist.co/user/{username}"
-    return f"https://myanimelist.net/profile/{username}"
-
-
-def carregar_fontes(guild_id: int) -> dict[str, str]:
-    """Retorna { username: fonte } dos usuários da guild (uma consulta só)."""
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT username, fonte FROM mal_usuarios WHERE guild_id = ?", (guild_id,))
-        rows = c.fetchall()
-    return {r[0]: r[1] for r in rows}
-
-
-def remover_usuario(guild_id: int, username: str):
-    with sqlite3.connect("usuarios.db") as conn:
-        conn.execute(
-            "DELETE FROM mal_usuarios WHERE guild_id = ? AND username = ?",
-            (guild_id, username)
-        )
-        # Limpa snapshots apenas se o usuário não estiver em nenhuma outra guild
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM mal_usuarios WHERE username = ?", (username,))
-        if c.fetchone()[0] == 0:
-            conn.execute("DELETE FROM mal_snapshots WHERE username = ?", (username,))
-            print(f"[MAL Tracker] Snapshots de '{username}' removidos (sem guilds restantes).")
-        conn.commit()
-
-
-# ──────────────────────────────────────────────
-#  Persistência — avatares
-# ──────────────────────────────────────────────
-
-def carregar_avatar(username: str) -> bytes | None:
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT icon FROM mal_avatares WHERE username = ?", (username,))
-        row = c.fetchone()
-    return row[0] if row else None
-
-
-def salvar_avatar(username: str, icon_bytes: bytes):
-    with sqlite3.connect("usuarios.db") as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO mal_avatares (username, icon, tamanho, atualizado_em) "
-            "VALUES (?, ?, ?, ?)",
-            (username, icon_bytes, len(icon_bytes), datetime.now(timezone.utc).isoformat())
-        )
-        conn.commit()
-
-
-def bytes_para_file(img_bytes: bytes, username: str) -> discord.File:
-    buffer = BytesIO(img_bytes)
-    buffer.seek(0)
-    return discord.File(buffer, filename=f"avatar_{username}.png")
-
-# ──────────────────────────────────────────────
-#  Persistência — capas de anime/mangá (cache local)
-# ──────────────────────────────────────────────
-
-def _garantir_tabela_capas(conn: sqlite3.Connection):
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS mal_capas (
-            item_id        TEXT NOT NULL,
-            tipo           TEXT NOT NULL,
-            imagem         BLOB NOT NULL,
-            atualizado_em  TEXT NOT NULL,
-            PRIMARY KEY (item_id, tipo)
-        )
-        """
-    )
-
-
-def carregar_capa(item_id: str, tipo: str) -> bytes | None:
-    with sqlite3.connect("usuarios.db") as conn:
-        _garantir_tabela_capas(conn)
-        c = conn.cursor()
-        c.execute(
-            "SELECT imagem FROM mal_capas WHERE item_id = ? AND tipo = ?",
-            (item_id, tipo)
-        )
-        row = c.fetchone()
-    return row[0] if row else None
-
-
-def salvar_capa(item_id: str, tipo: str, imagem_bytes: bytes):
-    with sqlite3.connect("usuarios.db") as conn:
-        _garantir_tabela_capas(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO mal_capas (item_id, tipo, imagem, atualizado_em) "
-            "VALUES (?, ?, ?, ?)",
-            (item_id, tipo, imagem_bytes, datetime.now(timezone.utc).isoformat())
-        )
-        conn.commit()
-
-# ──────────────────────────────────────────────
-#  Persistência — filtros
-# ──────────────────────────────────────────────
-
-def carregar_filtros(guild_id: int) -> dict[str, list[str]]:
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT tipo, status FROM mal_filtros WHERE guild_id = ?", (guild_id,))
-        rows = c.fetchall()
-
-    if not rows:
-        return {"anime": list(TODOS_STATUS_ANIME), "manga": list(TODOS_STATUS_MANGA)}
-
-    resultado: dict[str, list[str]] = {"anime": [], "manga": []}
-    for tipo, status in rows:
-        if tipo in resultado:
-            resultado[tipo].append(status)
-    return resultado
-
-
-def toggle_filtro(guild_id: int, tipo: str, status: str) -> bool:
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM mal_filtros WHERE guild_id = ?", (guild_id,))
-        if c.fetchone()[0] == 0:
-            for s in TODOS_STATUS_ANIME:
-                conn.execute("INSERT OR IGNORE INTO mal_filtros (guild_id, tipo, status) VALUES (?, 'anime', ?)", (guild_id, s))
-            for s in TODOS_STATUS_MANGA:
-                conn.execute("INSERT OR IGNORE INTO mal_filtros (guild_id, tipo, status) VALUES (?, 'manga', ?)", (guild_id, s))
-            conn.commit()
-
-        c.execute(
-            "SELECT 1 FROM mal_filtros WHERE guild_id = ? AND tipo = ? AND status = ?",
-            (guild_id, tipo, status)
-        )
-        ativo = c.fetchone() is not None
-
-        if ativo:
-            conn.execute(
-                "DELETE FROM mal_filtros WHERE guild_id = ? AND tipo = ? AND status = ?",
-                (guild_id, tipo, status)
-            )
-            habilitado = False
-        else:
-            conn.execute(
-                "INSERT OR IGNORE INTO mal_filtros (guild_id, tipo, status) VALUES (?, ?, ?)",
-                (guild_id, tipo, status)
-            )
-            habilitado = True
-
-        conn.commit()
-    return habilitado
-
-
-# ──────────────────────────────────────────────
-#  Persistência — snapshots (por username, sem guild_id)
-# ──────────────────────────────────────────────
-
-def usuario_tem_snapshots(username: str) -> bool:
-    """Verifica se o usuário já teve sua lista completa sincronizada."""
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT COUNT(*) FROM mal_snapshots WHERE username = ?",
-            (username,)
-        )
-        return c.fetchone()[0] > 0
-
-
-def carregar_snapshots(username: str, tipo: str) -> dict[str, tuple[str, str]]:
-    """
-    Retorna { item_id: (snapshot_json, updated_at) } para o usuário/tipo.
-    Snapshots são compartilhados entre guilds — um usuário tem apenas uma cópia
-    de sua lista, independente de quantos servidores ele está monitorado.
-    """
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT item_id, snapshot, updated_at FROM mal_snapshots "
-            "WHERE username = ? AND tipo = ?",
-            (username, tipo)
-        )
-        rows = c.fetchall()
-    return {row[0]: (row[1], row[2]) for row in rows}
-
-
-def salvar_snapshots_em_lote(
-    username: str,
-    tipo: str,
-    itens: list[tuple[str, str, str]]  # [(item_id, snapshot_json, updated_at), ...]
-):
-    """
-    Upsert em lote. guild_id propositalmente ausente — snapshots são globais por username.
-
-    Usa INSERT ... ON CONFLICT DO UPDATE (em vez de INSERT OR REPLACE) e
-    deliberadamente NÃO inclui `is_favorite` no SET: REPLACE apagava e
-    recriava a linha inteira, resetando is_favorite pra 0 toda vez que
-    qualquer campo de progresso mudava. Com upsert seletivo, is_favorite
-    fica intocado aqui — quem escreve nele é atualizar_favoritos_db.
-
-    IMPORTANTE: assume que existe uma constraint UNIQUE/PRIMARY KEY em
-    (username, tipo, item_id) em mal_snapshots.
-    """
-    if not itens:
-        return
-    with sqlite3.connect("usuarios.db") as conn:
-        conn.executemany(
-            """
-            INSERT INTO mal_snapshots (username, tipo, item_id, snapshot, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(username, tipo, item_id) DO UPDATE SET
-                snapshot   = excluded.snapshot,
-                updated_at = excluded.updated_at
-            """,
-            [(username, tipo, item_id, snap, upd) for item_id, snap, upd in itens]
-        )
-        conn.commit()
-
-
-def remover_itens(username: str, tipo: str, item_ids: list[str]):
-    """
-    Remove itens que o usuário apagou da própria lista: apaga a linha em
-    mal_snapshots E em mal_progresso_mensal (senão o progresso do item
-    removido continuaria contando no /mal_mensal). Se o usuário recolocar o
-    mesmo título depois, ele entra como item novo, do zero.
-    """
-    if not item_ids:
-        return
-    with sqlite3.connect("usuarios.db") as conn:
-        conn.executemany(
-            "DELETE FROM mal_snapshots WHERE username = ? AND tipo = ? AND item_id = ?",
-            [(username, tipo, item_id) for item_id in item_ids],
-        )
-        conn.executemany(
-            "DELETE FROM mal_progresso_mensal WHERE username = ? AND tipo = ? AND item_id = ?",
-            [(username, tipo, item_id) for item_id in item_ids],
-        )
-        conn.commit()
-
-
-# ──────────────────────────────────────────────
-#  Persistência — progresso mensal (tabela própria)
-# ──────────────────────────────────────────────
-#
-# Guardado separado de mal_snapshots (que representa só o estado ATUAL do
-# item no MAL). Cada linha acumula o progresso feito num item DENTRO do mês
-# corrente (mes_referencia); o acumulador reinicia sozinho assim que o item
-# é tocado de novo num mês diferente do salvo — então progresso parcial
-# (sem terminar o anime/mangá) também conta, não só conclusões.
-
-def carregar_progresso_mensal(username: str, tipo: str) -> dict[str, dict]:
-    """Retorna { item_id: {watched_at, mes_referencia, episodios_mes, capitulos_mes, volumes_mes, completou_mes, duracao_ep_min} }."""
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT item_id, watched_at, mes_referencia, episodios_mes, "
-            "capitulos_mes, volumes_mes, completou_mes, duracao_ep_min "
-            "FROM mal_progresso_mensal WHERE username = ? AND tipo = ?",
-            (username, tipo)
-        )
-        rows = c.fetchall()
-
-    resultado: dict[str, dict] = {}
-    for item_id, watched_at, mes_ref, ep_mes, cap_mes, vol_mes, comp_mes, dur_min in rows:
-        resultado[item_id] = {
-            "watched_at":     watched_at or "",
-            "mes_referencia": mes_ref or "",
-            "episodios_mes":  ep_mes or 0,
-            "capitulos_mes":  cap_mes or 0,
-            "volumes_mes":    vol_mes or 0,
-            "completou_mes":  comp_mes or 0,
-            "duracao_ep_min": dur_min or 0,
-        }
-    return resultado
-
-
-# [(item_id, watched_at, mes_referencia, episodios_mes, capitulos_mes, volumes_mes, completou_mes, duracao_ep_min), ...]
-# duracao_ep_min: duração média do episódio em minutos (0 = desconhecida/não aplicável a mangá).
-# Diferente dos outros campos, NÃO é um acumulador mensal — é um atributo do
-# próprio anime, então é sempre sobrescrito com o valor mais recente conhecido
-# (não reinicia quando o mês vira).
-ProgressoUpsert = tuple[str, str, str, int, int, int, int, int]
-
-
-def salvar_progresso_mensal_em_lote(username: str, tipo: str, itens: list[ProgressoUpsert]):
-    if not itens:
-        return
-    with sqlite3.connect("usuarios.db") as conn:
-        conn.executemany(
-            """
-            INSERT INTO mal_progresso_mensal
-                (username, tipo, item_id, watched_at, mes_referencia,
-                 episodios_mes, capitulos_mes, volumes_mes, completou_mes, duracao_ep_min)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(username, tipo, item_id) DO UPDATE SET
-                watched_at     = excluded.watched_at,
-                mes_referencia = excluded.mes_referencia,
-                episodios_mes  = excluded.episodios_mes,
-                capitulos_mes  = excluded.capitulos_mes,
-                volumes_mes    = excluded.volumes_mes,
-                completou_mes  = excluded.completou_mes,
-                duracao_ep_min = excluded.duracao_ep_min
-            """,
-            [
-                (username, tipo, item_id, watched_at, mes_ref, ep_mes, cap_mes, vol_mes, comp_mes, dur_min)
-                for item_id, watched_at, mes_ref, ep_mes, cap_mes, vol_mes, comp_mes, dur_min in itens
-            ]
-        )
-        conn.commit()
-
-
-# ──────────────────────────────────────────────
-#  Persistência — favoritos
-# ──────────────────────────────────────────────
-#
-# A fonte de favoritos (Jikan) foi descontinuada, então hoje NADA chama
-# estas funções. Elas ficam aqui, prontas, para quando uma nova fonte de
-# dados for implementada: basta obter um set[str] de anime_ids e chamar
-# atualizar_favoritos_db(username, ids).
-
-def carregar_ultima_sync_favoritos(username: str) -> datetime | None:
-    """Retorna o timestamp (UTC) da última sincronização de favoritos, ou None se nunca rodou."""
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT favoritos_sync_em FROM mal_usuarios_meta WHERE username = ?",
-            (username,)
-        )
-        row = c.fetchone()
-    if not row or not row[0]:
-        return None
-    try:
-        return datetime.fromisoformat(row[0])
-    except Exception:
-        return None
-
-
-def salvar_ultima_sync_favoritos(username: str, quando: datetime):
-    with sqlite3.connect("usuarios.db") as conn:
-        conn.execute(
-            "INSERT INTO mal_usuarios_meta (username, favoritos_sync_em) VALUES (?, ?) "
-            "ON CONFLICT(username) DO UPDATE SET favoritos_sync_em = excluded.favoritos_sync_em",
-            (username, quando.isoformat())
-        )
-        conn.commit()
-
-
-def _garantir_tabela_favoritos_lote(conn: sqlite3.Connection):
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS mal_favoritos_lote_meta (
-            id             INTEGER PRIMARY KEY CHECK (id = 1),
-            ultimo_lote_em TEXT NOT NULL
-        )
-        """
-    )
-
-
-def carregar_ultimo_lote_favoritos() -> datetime | None:
-    """
-    Timestamp (UTC) do início da última rodada de sincronização de favoritos
-    (todos os usuários). Controle de lote único, diferente de
-    carregar_ultima_sync_favoritos (por usuário, gravado só em caso de sucesso).
-    """
-    with sqlite3.connect("usuarios.db") as conn:
-        _garantir_tabela_favoritos_lote(conn)
-        c = conn.cursor()
-        c.execute("SELECT ultimo_lote_em FROM mal_favoritos_lote_meta WHERE id = 1")
-        row = c.fetchone()
-    if not row:
-        return None
-    try:
-        return datetime.fromisoformat(row[0])
-    except Exception:
-        return None
-
-
-def marcar_inicio_lote_favoritos(quando: datetime):
-    with sqlite3.connect("usuarios.db") as conn:
-        _garantir_tabela_favoritos_lote(conn)
-        conn.execute(
-            "INSERT INTO mal_favoritos_lote_meta (id, ultimo_lote_em) VALUES (1, ?) "
-            "ON CONFLICT(id) DO UPDATE SET ultimo_lote_em = excluded.ultimo_lote_em",
-            (quando.isoformat(),)
-        )
-        conn.commit()
-
-
-def atualizar_favoritos_db(username: str, ids_favoritos: set[str]):
-    """
-    Atualiza is_favorite em mal_snapshots para o usuário:
-      - 1 para os item_ids presentes em ids_favoritos
-      - 0 para todos os outros animes do usuário
-    """
-    with sqlite3.connect("usuarios.db") as conn:
-        if ids_favoritos:
-            placeholders = ",".join("?" * len(ids_favoritos))
-            conn.execute(
-                f"UPDATE mal_snapshots SET is_favorite = 1 "
-                f"WHERE username = ? AND tipo = 'anime' AND item_id IN ({placeholders})",
-                (username, *ids_favoritos),
-            )
-            conn.execute(
-                f"UPDATE mal_snapshots SET is_favorite = 0 "
-                f"WHERE username = ? AND tipo = 'anime' AND item_id NOT IN ({placeholders})",
-                (username, *ids_favoritos),
-            )
-        else:
-            conn.execute(
-                "UPDATE mal_snapshots SET is_favorite = 0 WHERE username = ? AND tipo = 'anime'",
-                (username,),
-            )
-        conn.commit()
-
-
 # ──────────────────────────────────────────────
 #  Helper Discord — avatar
 # ──────────────────────────────────────────────
 #
 # Compressão/recorte de avatares e capas vive em cogs/mal_visual.py
 # (importado no topo deste arquivo).
+
+def bytes_para_file(img_bytes: bytes, username: str) -> discord.File:
+    buffer = BytesIO(img_bytes)
+    buffer.seek(0)
+    return discord.File(buffer, filename=f"avatar_{username}.png")
+
 
 def bytes_para_file_do_avatar(img_bytes: bytes, username: str) -> discord.File:
     buffer = BytesIO(img_bytes)
@@ -716,627 +243,13 @@ def _normalizar_anilist(entry: dict, tipo: str) -> dict:
     return {"node": node, "list_status": ls}
 
 
-# ──────────────────────────────────────────────
-#  Cog principal
-# ──────────────────────────────────────────────
+MU_API = "https://api.mangaupdates.com/v1"
+MU_VALIDADE = timedelta(hours=12)
 
 
-# ──────────────────────────────────────────────
-#  Interfaces administrativas — Components V2
-# ──────────────────────────────────────────────
-
-class MalEntradaView(discord.ui.LayoutView):
-    """Resposta visual V2 para o cadastro de um perfil do MyAnimeList."""
-
-    def __init__(self, username: str, titulo: str, descricao: str, sucesso: bool, sincronizando: bool = False, fonte: str = FONTE_MAL, discord_id: int | None = None):
-        super().__init__(timeout=180)
-        link_perfil = url_perfil(username, fonte)
-        nome_plataforma = nome_fonte(fonte)
-        cor = 0x2E9D62 if sucesso else 0xD64545
-        container = discord.ui.Container(
-            discord.ui.TextDisplay(f"# {'✅' if sucesso else '⚠️'} {titulo}"),
-            discord.ui.TextDisplay(descricao),
-            accent_color=cor,
-        )
-        container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(f"**Perfil ({nome_plataforma}):** [{username}]({link_perfil})"))
-        if sucesso:
-            if discord_id:
-                container.add_item(discord.ui.TextDisplay(
-                    f"**Dono da conta:** <@{discord_id}>"
-                ))
-            if sincronizando:
-                container.add_item(discord.ui.TextDisplay(
-                    "🔄 **Sincronização inicial em andamento**\n"
-                    "A lista completa está sendo importada em segundo plano. "
-                    "As notificações começam depois que essa sincronização terminar."
-                ))
-            else:
-                container.add_item(discord.ui.TextDisplay(
-                    "📡 Este perfil já possuía dados sincronizados e será incluído "
-                    "nas próximas verificações do monitoramento."
-                ))
-            container.add_item(discord.ui.TextDisplay(
-                "🖼️ Para personalizar a foto exibida nos cards, use `/mal_avatar`."
-            ))
-            linha = discord.ui.ActionRow()
-            linha.add_item(discord.ui.Button(
-                label=f"Abrir perfil no {nome_plataforma}",
-                style=discord.ButtonStyle.link,
-                url=link_perfil,
-                emoji="🔗",
-            ))
-            container.add_item(linha)
-        self.add_item(container)
-
-
-
-
-class MalSairConfirmView(discord.ui.LayoutView):
-    """Confirmação V2 para remover um perfil do monitoramento da guild."""
-
-    def __init__(self, cog, guild_id: int, username: str, owner_id: int):
-        super().__init__(timeout=120)
-        self.cog = cog
-        self.guild_id = guild_id
-        self.username = username
-        self.owner_id = owner_id
-        container = discord.ui.Container(
-            discord.ui.TextDisplay("# ⚠️ Confirmar remoção"),
-            discord.ui.TextDisplay(
-                f"Você está prestes a remover **{username}** da lista de monitoramento deste servidor.\n"
-                "Essa ação interrompe o acompanhamento nesta guild. Os dados compartilhados e snapshots "
-                "só são removidos conforme as regras de persistência já existentes."
-            ),
-            accent_color=0xD69E36,
-        )
-        container.add_item(discord.ui.Separator())
-        row = discord.ui.ActionRow()
-        confirmar = discord.ui.Button(label="Confirmar remoção", style=discord.ButtonStyle.danger, emoji="🗑️")
-        cancelar = discord.ui.Button(label="Cancelar", style=discord.ButtonStyle.secondary, emoji="↩️")
-        confirmar.callback = self._confirmar
-        cancelar.callback = self._cancelar
-        row.add_item(confirmar)
-        row.add_item(cancelar)
-        container.add_item(row)
-        self.add_item(container)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "Somente quem iniciou esta remoção pode confirmar ou cancelar.", ephemeral=True
-            )
-            return False
-        return True
-
-    async def _confirmar(self, interaction: discord.Interaction):
-        # Revalida a associação antes de excluir: o perfil pode ter sido removido
-        # por outro administrador enquanto esta confirmação estava aberta.
-        usuarios_atuais = carregar_usuarios(self.guild_id)
-        username_atual = next(
-            (u for u in usuarios_atuais if u.lower() == self.username.lower()),
-            None,
-        )
-        if username_atual is None:
-            resultado = discord.ui.LayoutView(timeout=60)
-            resultado.add_item(discord.ui.Container(
-                discord.ui.TextDisplay("# ⚠️ Perfil não encontrado"),
-                discord.ui.TextDisplay(
-                    "Este perfil já não está cadastrado no monitoramento desta guild."
-                ),
-                accent_color=0xD69E36,
-            ))
-            await interaction.response.edit_message(view=resultado)
-            return
-
-        remover_usuario(self.guild_id, username_atual)
-        resultado = discord.ui.LayoutView(timeout=60)
-        container = discord.ui.Container(
-            discord.ui.TextDisplay("# ✅ Perfil removido"),
-            discord.ui.TextDisplay(
-                f"**{self.username}** não faz mais parte do monitoramento deste servidor."
-            ),
-            accent_color=0x2E9D62,
-        )
-        resultado.add_item(container)
-        await interaction.response.edit_message(view=resultado)
-        print(f"[MAL Tracker] '{self.username}' removido por {interaction.user} na guild {self.guild_id}.")
-
-    async def _cancelar(self, interaction: discord.Interaction):
-        resultado = discord.ui.LayoutView(timeout=60)
-        resultado.add_item(discord.ui.Container(
-            discord.ui.TextDisplay("# ↩️ Remoção cancelada"),
-            discord.ui.TextDisplay(f"**{self.username}** continua na lista de monitoramento."),
-            accent_color=0x5865F2,
-        ))
-        await interaction.response.edit_message(view=resultado)
-
-
-class MalFiltrosView(discord.ui.LayoutView):
-    """Painel V2 para alternar filtros sem alterar o esquema do SQLite."""
-
-    def __init__(self, guild_id: int, owner_id: int):
-        super().__init__(timeout=300)
-        self.guild_id = guild_id
-        self.owner_id = owner_id
-        self._montar()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "Este painel foi aberto por outro administrador. Use `/mal_filtros` para abrir o seu.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    def _montar(self):
-        filtros = carregar_filtros(self.guild_id)
-        container = discord.ui.Container(
-            discord.ui.TextDisplay("# 🎛️ Filtros de status — MAL Tracker"),
-            discord.ui.TextDisplay(
-                "Clique nos botões para ativar ou desativar os status que entram "
-                "nos relatórios desta guild. Verde indica ativo; cinza indica inativo."
-            ),
-            accent_color=0x2E51A2,
-        )
-        container.add_item(discord.ui.Separator())
-
-        configuracoes = (
-            ("anime", "🎬 Anime", ROTULOS_ANIME),
-            ("manga", "📚 Mangá", ROTULOS_MANGA),
-        )
-
-        for tipo, titulo, rotulos in configuracoes:
-            container.add_item(discord.ui.TextDisplay(f"## {titulo}"))
-            linha = discord.ui.ActionRow()
-
-            for status, label in rotulos.items():
-                ativo = status in filtros[tipo]
-                botao = discord.ui.Button(
-                    label=label,
-                    style=discord.ButtonStyle.success if ativo else discord.ButtonStyle.secondary,
-                    emoji="🟢" if ativo else "⚪",
-                    custom_id=f"mal:filtro:{self.guild_id}:{tipo}:{status}",
-                )
-
-                async def alternar(
-                    interaction: discord.Interaction,
-                    tipo_atual=tipo,
-                    status_atual=status,
-                ):
-                    toggle_filtro(self.guild_id, tipo_atual, status_atual)
-                    await interaction.response.edit_message(
-                        view=MalFiltrosView(self.guild_id, self.owner_id)
-                    )
-
-                botao.callback = alternar
-                linha.add_item(botao)
-
-            container.add_item(linha)
-            container.add_item(discord.ui.Separator())
-
-        container.add_item(
-            discord.ui.TextDisplay(
-                "-# As alterações são gravadas imediatamente no banco atual. "
-                "O comando `/mal_filtro_toggle` continua disponível."
-            )
-        )
-        self.add_item(container)
-
-
-
-class MalListaView(discord.ui.LayoutView):
-    """Lista pública e paginada dos usuários MAL monitorados nesta guild."""
-
-    ITENS_POR_PAGINA = 10
-
-    def __init__(self, guild_id: int, pagina: int = 0):
-        super().__init__(timeout=300)
-        self.guild_id = guild_id
-        self.pagina = max(0, pagina)
-        self._montar()
-
-    def _montar(self):
-        usuarios = carregar_usuarios(self.guild_id)
-        total = len(usuarios)
-        total_paginas = max(1, (total + self.ITENS_POR_PAGINA - 1) // self.ITENS_POR_PAGINA)
-        self.pagina = min(self.pagina, total_paginas - 1)
-
-        inicio = self.pagina * self.ITENS_POR_PAGINA
-        fim = inicio + self.ITENS_POR_PAGINA
-        usuarios_pagina = usuarios[inicio:fim]
-        fontes = carregar_fontes(self.guild_id)
-
-        if usuarios_pagina:
-            linhas = [
-                f"**{indice}.** [{username}]({url_perfil(username, fontes.get(username, FONTE_MAL))})"
-                f" · {nome_fonte(fontes.get(username, FONTE_MAL))}"
-                for indice, username in enumerate(usuarios_pagina, start=inicio + 1)
-            ]
-            descricao = "\n".join(linhas)
-        else:
-            descricao = "Nenhum usuário está sendo monitorado nesta guild. Use `/mal_entrar` para adicionar um perfil."
-
-        container = discord.ui.Container(
-            discord.ui.TextDisplay("# 📋 Usuários monitorados"),
-            discord.ui.TextDisplay(descricao),
-            accent_color=0x2E51A2,
-        )
-        container.add_item(discord.ui.Separator())
-
-        if total:
-            rodape = (
-                f"**{total}** usuário(s) monitorado(s) · "
-                f"Página **{self.pagina + 1}/{total_paginas}**"
-            )
-        else:
-            rodape = "Nenhum usuário cadastrado"
-
-        container.add_item(discord.ui.TextDisplay(f"-# {rodape}"))
-
-        controles = discord.ui.ActionRow()
-
-        anterior = discord.ui.Button(
-            label="Anterior",
-            emoji="◀️",
-            style=discord.ButtonStyle.secondary,
-            disabled=(self.pagina == 0 or total == 0),
-            custom_id=f"mal:lista:anterior:{self.guild_id}:{self.pagina}",
-        )
-
-        async def ir_anterior(interaction: discord.Interaction):
-            await interaction.response.edit_message(
-                view=MalListaView(self.guild_id, self.pagina - 1)
-            )
-
-        anterior.callback = ir_anterior
-        controles.add_item(anterior)
-
-        indicador = discord.ui.Button(
-            label=f"{self.pagina + 1}/{total_paginas}",
-            style=discord.ButtonStyle.secondary,
-            disabled=True,
-        )
-        controles.add_item(indicador)
-
-        proximo = discord.ui.Button(
-            label="Próxima",
-            emoji="▶️",
-            style=discord.ButtonStyle.secondary,
-            disabled=(self.pagina >= total_paginas - 1 or total == 0),
-            custom_id=f"mal:lista:proxima:{self.guild_id}:{self.pagina}",
-        )
-
-        async def ir_proxima(interaction: discord.Interaction):
-            await interaction.response.edit_message(
-                view=MalListaView(self.guild_id, self.pagina + 1)
-            )
-
-        proximo.callback = ir_proxima
-        controles.add_item(proximo)
-
-        atualizar = discord.ui.Button(
-            label="Atualizar",
-            emoji="🔄",
-            style=discord.ButtonStyle.primary,
-            custom_id=f"mal:lista:atualizar:{self.guild_id}:{self.pagina}",
-        )
-
-        async def atualizar_lista(interaction: discord.Interaction):
-            # Reconsulta o banco para refletir entradas e remoções recentes.
-            await interaction.response.edit_message(
-                view=MalListaView(self.guild_id, self.pagina)
-            )
-
-        atualizar.callback = atualizar_lista
-        controles.add_item(atualizar)
-
-        container.add_item(controles)
-        self.add_item(container)
-
-
-class MalStatusView(discord.ui.LayoutView):
-    """Painel V2 de diagnóstico do monitoramento MAL."""
-
-    def __init__(self, cog: "MalTrackerCog", guild_id: int, owner_id: int):
-        super().__init__(timeout=300)
-        self.cog = cog
-        self.guild_id = guild_id
-        self.owner_id = owner_id
-        self._montar()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "Este painel foi aberto por outro administrador. Use `/mal_status` para abrir o seu.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    def _montar(self):
-        usuarios = carregar_usuarios(self.guild_id)
-        total_anime = 0
-        total_manga = 0
-        linhas_usuarios = []
-        fontes = carregar_fontes(self.guild_id)
-
-        for username in usuarios:
-            snaps_anime = carregar_snapshots(username, "anime")
-            snaps_manga = carregar_snapshots(username, "manga")
-            total_anime += len(snaps_anime)
-            total_manga += len(snaps_manga)
-
-            if username in self.cog._sync_em_andamento:
-                situacao = "⏳ sincronizando lista completa"
-            else:
-                situacao = f"🎬 {len(snaps_anime)} animes · 📚 {len(snaps_manga)} mangás"
-            plataforma = nome_fonte(fontes.get(username, FONTE_MAL))
-            linhas_usuarios.append(f"• **{username}** ({plataforma}) — {situacao}")
-
-        proxima = self.cog.monitorar_loop.next_iteration
-        proxima_str = f"<t:{int(proxima.timestamp())}:R>" if proxima else "Não agendado"
-        loop_status = "🟢 Em execução" if self.cog.monitorar_loop.is_running() else "🔴 Parado"
-
-        canal_id = get_config(self.guild_id, "canal_mal")
-        canal_str = f"<#{canal_id}>" if canal_id else "Não configurado"
-
-        if linhas_usuarios:
-            limite = 12
-            usuarios_str = "\n".join(linhas_usuarios[:limite])
-            if len(linhas_usuarios) > limite:
-                usuarios_str += f"\n-# E mais {len(linhas_usuarios) - limite} usuário(s)."
-        else:
-            usuarios_str = "Nenhum usuário monitorado nesta guild."
-
-        texto = (
-            "# 📊 MAL Tracker — Status administrativo\n"
-            f"**Monitoramento:** {loop_status}\n"
-            f"**Próxima verificação:** {proxima_str}\n"
-            f"**Canal de relatórios:** {canal_str}\n\n"
-            "## Visão geral\n"
-            f"**Usuários monitorados:** {len(usuarios)}\n"
-            f"**Snapshots de anime:** {total_anime}\n"
-            f"**Snapshots de mangá:** {total_manga}\n"
-            f"**Sincronizações em andamento:** {len(self.cog._sync_em_andamento)}\n\n"
-            "## Usuários desta guild\n"
-            f"{usuarios_str}"
-        )
-
-        container = discord.ui.Container(
-            discord.ui.TextDisplay(texto),
-            accent_color=0x2E51A2,
-        )
-        container.add_item(discord.ui.Separator())
-
-        linha = discord.ui.ActionRow()
-        atualizar = discord.ui.Button(
-            label="Atualizar painel",
-            style=discord.ButtonStyle.primary,
-            emoji="🔄",
-            custom_id=f"mal:status:atualizar:{self.guild_id}",
-        )
-
-        async def atualizar_painel(interaction: discord.Interaction):
-            await interaction.response.edit_message(
-                view=MalStatusView(self.cog, self.guild_id, self.owner_id)
-            )
-
-        atualizar.callback = atualizar_painel
-        linha.add_item(atualizar)
-        container.add_item(linha)
-        container.add_item(
-            discord.ui.TextDisplay(
-                "-# Os números de snapshots são lidos do banco existente; "
-                "nenhuma tabela ou registro é criado por este painel."
-            )
-        )
-        self.add_item(container)
-
-
-
-class MalRelatorioConfirmView(discord.ui.LayoutView):
-    """Confirmação V2 para executar manualmente a coleta e o envio do relatório."""
-
-    def __init__(self, cog, guild_id: int, owner_id: int):
-        super().__init__(timeout=120)
-        self.cog = cog
-        self.guild_id = guild_id
-        self.owner_id = owner_id
-        self._montar()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "Somente quem abriu este painel pode confirmar ou cancelar o relatório.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    def _montar(self):
-        container = discord.ui.Container(
-            discord.ui.TextDisplay("# 📊 Gerar relatório MAL"),
-            discord.ui.TextDisplay(
-                "Esta ação executará uma verificação manual dos perfis desta guild "
-                "e enviará as atualizações encontradas no canal configurado."
-            ),
-            discord.ui.Separator(),
-            discord.ui.TextDisplay(
-                "**O que vai acontecer?**\n"
-                "- Consultar as listas monitoradas desta guild.\n"
-                "- Comparar os dados com os snapshots existentes.\n"
-                "- Enviar os cards e imagens PNG pelo fluxo atual.\n\n"
-                "A fiscalização automática não será alterada."
-            ),
-            accent_color=0x2E51A2,
-        )
-        row = discord.ui.ActionRow()
-        confirmar = discord.ui.Button(
-            label="Executar relatório",
-            style=discord.ButtonStyle.success,
-            emoji="📨",
-        )
-        cancelar = discord.ui.Button(
-            label="Cancelar",
-            style=discord.ButtonStyle.secondary,
-            emoji="✖️",
-        )
-        confirmar.callback = self._confirmar
-        cancelar.callback = self._cancelar
-        row.add_item(confirmar)
-        row.add_item(cancelar)
-        container.add_item(row)
-        self.add_item(container)
-
-    async def _confirmar(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-
-        mudancas = await self.cog._coletar_mudancas(self.guild_id)
-        if not mudancas:
-            resultado = discord.ui.LayoutView(timeout=60)
-            resultado.add_item(discord.ui.Container(
-                discord.ui.TextDisplay("# ✅ Verificação concluída"),
-                discord.ui.TextDisplay(
-                    "Nenhuma atualização nova foi encontrada desde a última verificação."
-                ),
-                accent_color=0x2E9D62,
-            ))
-            await interaction.followup.send(view=resultado, ephemeral=True)
-            return
-
-        canal_id = get_config(self.guild_id, "canal_mal")
-        canal = self.cog.bot.get_channel(canal_id) if canal_id else None
-        if canal is None:
-            resultado = discord.ui.LayoutView(timeout=60)
-            resultado.add_item(discord.ui.Container(
-                discord.ui.TextDisplay("# ⚠️ Canal não configurado"),
-                discord.ui.TextDisplay(
-                    "Não encontrei o canal de relatórios desta guild. "
-                    "Configure-o usando `/config_canal` e tente novamente."
-                ),
-                accent_color=0xD69E36,
-            ))
-            await interaction.followup.send(view=resultado, ephemeral=True)
-            return
-
-        total = await self.cog._enviar_relatorio(canal, mudancas)
-        resultado = discord.ui.LayoutView(timeout=60)
-        resultado.add_item(discord.ui.Container(
-            discord.ui.TextDisplay("# ✅ Relatório enviado"),
-            discord.ui.TextDisplay(
-                f"Foram enviadas **{total} atualização(ões)** para "
-                f"{canal.mention}."
-            ),
-            accent_color=0x2E9D62,
-        ))
-        await interaction.followup.send(view=resultado, ephemeral=True)
-
-    async def _cancelar(self, interaction: discord.Interaction):
-        resultado = discord.ui.LayoutView(timeout=60)
-        resultado.add_item(discord.ui.Container(
-            discord.ui.TextDisplay("# ↩️ Relatório cancelado"),
-            discord.ui.TextDisplay("Nenhuma verificação manual foi iniciada."),
-            accent_color=0x5865F2,
-        ))
-        await interaction.response.edit_message(view=resultado)
-
-
-class MalFiltroToggleConfirmView(discord.ui.LayoutView):
-    """Confirma uma alteração individual de filtro, mantendo a função SQLite original."""
-
-    def __init__(
-        self,
-        guild_id: int,
-        owner_id: int,
-        tipo: str,
-        status_real: str,
-        label: str,
-    ):
-        super().__init__(timeout=120)
-        self.guild_id = guild_id
-        self.owner_id = owner_id
-        self.tipo = tipo
-        self.status_real = status_real
-        self.label = label
-        self._montar()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "Somente quem abriu este painel pode alterar este filtro.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    def _montar(self):
-        filtros = carregar_filtros(self.guild_id)
-        ativo = self.status_real in filtros[self.tipo]
-        estado = "ATIVO" if ativo else "INATIVO"
-        acao = "desativar" if ativo else "ativar"
-        container = discord.ui.Container(
-            discord.ui.TextDisplay("# 🎛️ Alterar filtro de monitoramento"),
-            discord.ui.TextDisplay(
-                f"**Categoria:** {'Anime' if self.tipo == 'anime' else 'Mangá'}\n"
-                f"**Status:** {self.label}\n"
-                f"**Estado atual:** {'🟢' if ativo else '⚪'} {estado}"
-            ),
-            discord.ui.Separator(),
-            discord.ui.TextDisplay(
-                f"Confirme para **{acao}** este status nos relatórios desta guild. "
-                "A alteração será salva imediatamente."
-            ),
-            accent_color=0x2E51A2,
-        )
-        row = discord.ui.ActionRow()
-        confirmar = discord.ui.Button(
-            label=f"Confirmar {'desativação' if ativo else 'ativação'}",
-            style=discord.ButtonStyle.success,
-            emoji="✔️",
-        )
-        cancelar = discord.ui.Button(
-            label="Cancelar",
-            style=discord.ButtonStyle.secondary,
-            emoji="✖️",
-        )
-        confirmar.callback = self._confirmar
-        cancelar.callback = self._cancelar
-        row.add_item(confirmar)
-        row.add_item(cancelar)
-        container.add_item(row)
-        self.add_item(container)
-
-    async def _confirmar(self, interaction: discord.Interaction):
-        habilitado = toggle_filtro(self.guild_id, self.tipo, self.status_real)
-        resultado = discord.ui.LayoutView(timeout=60)
-        resultado.add_item(discord.ui.Container(
-            discord.ui.TextDisplay(
-                "# ✅ Filtro ativado" if habilitado else "# ⚪ Filtro desativado"
-            ),
-            discord.ui.TextDisplay(
-                f"O status **{self.label}** de "
-                f"**{'Anime' if self.tipo == 'anime' else 'Mangá'}** foi "
-                f"{'habilitado' if habilitado else 'desabilitado'} nesta guild."
-            ),
-            accent_color=0x2E9D62 if habilitado else 0x5865F2,
-        ))
-        await interaction.response.edit_message(view=resultado)
-        print(
-            f"[MAL Tracker] Status '{self.status_real}' ({self.tipo}) "
-            f"{'habilitado' if habilitado else 'desabilitado'} por "
-            f"{interaction.user} na guild {self.guild_id}."
-        )
-
-    async def _cancelar(self, interaction: discord.Interaction):
-        resultado = discord.ui.LayoutView(timeout=60)
-        resultado.add_item(discord.ui.Container(
-            discord.ui.TextDisplay("# ↩️ Alteração cancelada"),
-            discord.ui.TextDisplay("O filtro permaneceu com a configuração anterior."),
-            accent_color=0x5865F2,
-        ))
-        await interaction.response.edit_message(view=resultado)
+def _normalizar_titulo(titulo: str) -> str:
+    texto = unicodedata.normalize("NFKC", html.unescape(titulo or "")).casefold()
+    return re.sub(r"[\W_]+", "", texto)
 
 
 class MalTrackerCog(commands.Cog):
@@ -1350,10 +263,12 @@ class MalTrackerCog(commands.Cog):
         # Conjunto de usernames com sincronização completa em andamento,
         # para evitar disparar múltiplas tarefas paralelas para o mesmo usuário.
         self._sync_em_andamento: set[str] = set()
-        # Cache de mudanças do ciclo atual: { username: {"anime": [...], "manga": [...]} }
-        # Populado UMA VEZ por usuário antes de processar qualquer guild,
-        # para que guilds múltiplas recebam exatamente o mesmo conjunto de mudanças.
-        self._cache_mudancas_ciclo: dict[str, dict[str, list[dict]]] = {}
+        # Tasks de sync por username: permite cancelar quando o usuário sai (e a
+        # referência forte impede o asyncio de descartar a task no meio).
+        self._tasks_sync: dict[str, asyncio.Task] = {}
+        # Um ciclo por vez: o loop horário e o /mal_relatorio usam os mesmos caches
+        # e snapshots, então nunca podem rodar juntos.
+        self._lock_ciclo = asyncio.Lock()
         # Manager central de easter eggs (ver cogs/mal_easter_eggs.py). O cog
         # não conhece nenhum easter egg específico — só delega a detecção e
         # o envio a esta instância, que despacha para quem estiver registrado.
@@ -1377,6 +292,8 @@ class MalTrackerCog(commands.Cog):
 
     def cog_unload(self):
         self.monitorar_loop.cancel()
+        for username in list(self._tasks_sync):
+            self.cancelar_sync(username)
         if self._session and not self._session.closed:
             asyncio.create_task(self._session.close())
         if self._session_al and not self._session_al.closed:
@@ -1442,9 +359,10 @@ class MalTrackerCog(commands.Cog):
             "nsfw": "true",
         }
         TENTATIVAS = 3
+        timeout = aiohttp.ClientTimeout(total=TIMEOUT_MAL_CICLO if limite <= LIMITE_LOOP else TIMEOUT_MAL_SYNC)
         for tentativa in range(1, TENTATIVAS + 1):
             try:
-                async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=45)) as resp:
+                async with mal_get(session, url, params=params, timeout=timeout) as resp:
                     if resp.status == 200:
                         return (await resp.json()).get("data", [])
                     if resp.status == 403:
@@ -1459,11 +377,24 @@ class MalTrackerCog(commands.Cog):
                 if tentativa < TENTATIVAS:
                     await asyncio.sleep(2 ** tentativa * 2)
             except Exception as e:
-                print(f"[MAL Tracker] Exceção ao buscar {tipo}list de '{username}': {e!r}")
+                erros.registrar(e, f"Exceção ao buscar {tipo}list de '{username}'")
                 return None
 
         print(f"[MAL Tracker] ❌ {tipo}list de '{username}': todas as {TENTATIVAS} tentativas falharam.")
         return None
+
+    async def _post_anilist(self, session: aiohttp.ClientSession, payload: dict) -> aiohttp.ClientResponse:
+        """POST no AniList. Se o limite por minuto estourou (429), espera o que ele pedir e tenta mais uma vez."""
+        timeout = aiohttp.ClientTimeout(total=30)
+        resp = await session.post(ANILIST_URL, json=payload, timeout=timeout)
+        if resp.status != 429:
+            return resp
+        espera = resp.headers.get("Retry-After", "")
+        espera = min(int(espera), ESPERA_MAX_ANILIST) if espera.isdecimal() else ESPERA_MAX_ANILIST
+        resp.release()
+        print(f"[MAL Tracker] Limite do AniList atingido, esperando {espera}s.")
+        await asyncio.sleep(espera)
+        return await session.post(ANILIST_URL, json=payload, timeout=timeout)
 
     async def _buscar_lista_anilist(
         self, username: str, tipo: str, limite: int, offset: int
@@ -1492,9 +423,7 @@ class MalTrackerCog(commands.Cog):
                         "perPage": ANILIST_POR_PAGINA,
                     },
                 }
-                async with session.post(
-                    ANILIST_URL, json=payload, timeout=aiohttp.ClientTimeout(total=30)
-                ) as resp:
+                async with await self._post_anilist(session, payload) as resp:
                     corpo = await resp.json(content_type=None)
                     if resp.status != 200 or corpo.get("errors"):
                         msg = ""
@@ -1507,11 +436,11 @@ class MalTrackerCog(commands.Cog):
                 itens.extend(_normalizar_anilist(e, tipo) for e in page["mediaList"])
                 if not page["pageInfo"]["hasNextPage"]:
                     break
-        except asyncio.TimeoutError:
-            print(f"[MAL Tracker] Timeout no AniList ({tipo}list de '{username}').")
+        except asyncio.TimeoutError as e:
+            erros.registrar(e, f"Timeout no AniList ({tipo}list de '{username}').")
             return None
         except Exception as e:
-            print(f"[MAL Tracker] Exceção no AniList ({tipo}list de '{username}'): {e}")
+            erros.registrar(e, f"Exceção no AniList ({tipo}list de '{username}')")
             return None
 
         return itens[:limite]
@@ -1547,8 +476,8 @@ class MalTrackerCog(commands.Cog):
 
             session = await self._get_session()
             url = f"{MAL_API_BASE}/{tipo}/{item_id}"
-            async with session.get(
-                url, params={"fields": "title,main_picture"},
+            async with mal_get(
+                session, url, params={"fields": "title,main_picture"},
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as resp:
                 if resp.status != 200:
@@ -1558,7 +487,7 @@ class MalTrackerCog(commands.Cog):
                 foto = dados.get("main_picture") or {}
                 return dados.get("title") or generico, foto.get("medium") or foto.get("large")
         except Exception as e:
-            print(f"[MAL Tracker] ⚠️  Não consegui buscar info de {tipo}/{item_id}: {e!r}")
+            erros.registrar(e, f"Não consegui buscar info de {tipo}/{item_id}")
             return generico, None
 
     async def _montar_entradas_removidos(self, item_ids: list[str], tipo: str) -> list[dict]:
@@ -1587,13 +516,16 @@ class MalTrackerCog(commands.Cog):
     #  Sincronização completa (paginada, com rate limiting)
     # ──────────────────────────────────────────
 
-    async def _sincronizar_lista_completa(self, username: str, tipo: str):
+    async def _sincronizar_lista_completa(self, username: str, tipo: str) -> bool:
         """
         Percorre todas as páginas da lista do usuário e persiste snapshots.
+        Retorna True (e marca o sync como concluído) só se chegou ao fim da lista;
+        se for interrompido, o próximo ciclo do loop tenta de novo.
         Pausa entre cada página para respeitar o rate limit da fonte
         (PAUSA_PAGINACAO no MAL, PAUSA_PAGINACAO_ANILIST no AniList).
         Não gera relatório — serve apenas para popular o banco.
         """
+        inicio = datetime.now(timezone.utc)
         fonte = carregar_fonte(username)
         pausa = PAUSA_PAGINACAO_ANILIST if fonte == FONTE_ANILIST else PAUSA_PAGINACAO
 
@@ -1605,8 +537,8 @@ class MalTrackerCog(commands.Cog):
             pagina = await self._buscar_lista(username, tipo, limite=LIMITE_PAGINA, offset=offset, fonte=fonte)
 
             if pagina is None:
-                print(f"[MAL Tracker] ⚠️  Sync de '{username}' ({tipo}) interrompido na página offset={offset}.")
-                break
+                print(f"[MAL Tracker] ⚠️  Sync de '{username}' ({tipo}) interrompido na página offset={offset} — nova tentativa no próximo ciclo.")
+                return False
 
             if not pagina:
                 break  # Lista esgotada
@@ -1626,11 +558,10 @@ class MalTrackerCog(commands.Cog):
             # loop horário é quem vai preencher os acumuladores dali pra frente.
             # duracao_ep_min já entra preenchida (quando disponível) mesmo no
             # baseline — não é um acumulador, é só um atributo do anime.
-            upserts_progresso = [
-                (str(item["node"]["id"]), "", "", 0, 0, 0, 0, _duracao_min_do_node(item["node"]))
+            criar_baseline_progresso(username, tipo, [
+                (str(item["node"]["id"]), _duracao_min_do_node(item["node"]))
                 for item in pagina
-            ]
-            salvar_progresso_mensal_em_lote(username, tipo, upserts_progresso)
+            ])
             total  += len(pagina)
             offset += len(pagina)
 
@@ -1643,25 +574,40 @@ class MalTrackerCog(commands.Cog):
             print(f"[MAL Tracker]    Aguardando {pausa:.0f}s antes da próxima página...")
             await asyncio.sleep(pausa)
 
+        marcar_sync_concluido(username, tipo, inicio)
         print(f"[MAL Tracker] ✅ Sync completo de '{username}' ({tipo}): {total} itens.")
+        return True
+
+    def _iniciar_sync(self, username: str):
+        """Dispara o sync em background, se já não houver um rodando para o usuário."""
+        if username in self._tasks_sync:
+            return
+        task = asyncio.create_task(self._sincronizar_usuario_completo(username))
+        self._tasks_sync[username] = task
+
+        def ao_terminar(t: asyncio.Task):
+            if self._tasks_sync.get(username) is t:
+                del self._tasks_sync[username]
+
+        task.add_done_callback(ao_terminar)
+        erros.vigiar(task, f"sync inicial de '{username}'")
+
+    def cancelar_sync(self, username: str):
+        """Interrompe o sync de quem saiu, para não gravar snapshots órfãos."""
+        task = self._tasks_sync.pop(username, None)
+        if task:
+            task.cancel()
 
     async def _sincronizar_usuario_completo(self, username: str):
         """
-        Dispara a sincronização completa de anime + manga para um usuário.
-        Idempotente: não faz nada se o usuário já tiver snapshots.
-        Usa _sync_em_andamento para evitar execuções paralelas.
+        Sincroniza as listas (anime/mangá) cujo sync inicial ainda não terminou.
+        Chame via _iniciar_sync, que evita execuções paralelas.
         """
-        if username in self._sync_em_andamento:
-            print(f"[MAL Tracker] Sync de '{username}' já em andamento, pulando.")
-            return
-        if usuario_tem_snapshots(username):
-            print(f"[MAL Tracker] '{username}' já tem snapshots. Sync completo não necessário.")
-            return
-
         self._sync_em_andamento.add(username)
         try:
-            await self._sincronizar_lista_completa(username, "anime")
-            await self._sincronizar_lista_completa(username, "manga")
+            for tipo in ("anime", "manga"):
+                if tipo not in carregar_estado_sync(username):
+                    await self._sincronizar_lista_completa(username, tipo)
         finally:
             self._sync_em_andamento.discard(username)
 
@@ -1684,11 +630,11 @@ class MalTrackerCog(commands.Cog):
         try:
             # replace(format="png") também converte avatares animados (gif) em imagem estática
             img_bytes = await membro.display_avatar.replace(format="png", size=256).read()
-            icon = recortar_e_comprimir_avatar(img_bytes, username)
+            icon = await asyncio.to_thread(recortar_e_comprimir_avatar, img_bytes, username)
             salvar_avatar(username, icon)
             return True
         except Exception as e:
-            print(f"[MAL Tracker] ⚠️  Não consegui usar o avatar do Discord para '{username}': {e}")
+            erros.registrar(e, f"Não consegui usar o avatar do Discord para '{username}'")
             return False
 
     async def _baixar_bytes(self, session: aiohttp.ClientSession, url: str) -> bytes | None:
@@ -1699,7 +645,7 @@ class MalTrackerCog(commands.Cog):
                     return None
                 return await resp.read()
         except Exception as e:
-            print(f"[MAL Tracker] ⚠️  Erro ao baixar {url}: {e}")
+            erros.registrar(e, f"Erro ao baixar {url}")
             return None
 
     async def _obter_capa_bytes(self, item_id: str, tipo: str, url: str | None) -> bytes | None:
@@ -1724,9 +670,9 @@ class MalTrackerCog(commands.Cog):
             return None
 
         try:
-            comprimido = comprimir_capa(img_bytes)
+            comprimido = await asyncio.to_thread(comprimir_capa, img_bytes)
         except Exception as e:
-            print(f"[MAL Tracker] ❌ Erro ao comprimir capa {tipo}/{item_id}: {e}")
+            erros.registrar(e, f"Erro ao comprimir capa {tipo}/{item_id}")
             return None
 
         salvar_capa(item_id, tipo, comprimido)
@@ -1782,12 +728,8 @@ class MalTrackerCog(commands.Cog):
         ou seja, é o próprio ato de detectar um novo progresso num mês novo
         que "fecha" o mês anterior daquele item específico.
 
-        NOTA (limitação conhecida e aceita): como isso reinicia por item, se
-        um item específico for atualizado entre 00:00 e 12:00 do dia 1º (já
-        no mês novo) ANTES do /mal_mensal gerar o relatório do mês anterior,
-        o total daquele item pro mês anterior já terá sido perdido/zerado.
-        Na prática costuma afetar no máximo 1-2 itens por usuário, só quando
-        a pessoa mexe na lista bem na virada do mês.
+        O mês anterior não se perde: cada gravação também vai para
+        mal_progresso_historico (ver salvar_progresso_mensal_em_lote).
         """
         mes_evento = self._mes_chave(updated_at)
 
@@ -1817,6 +759,7 @@ class MalTrackerCog(commands.Cog):
         status_permitidos: list[str],              # filtros já resolvidos pela guild
         primeira_vez: bool = False,                # True = usuário sem snapshots ainda
         username: str = "",                        # apenas para contexto nos logs
+        desde: datetime | None = None,             # última verificação bem-sucedida desta lista
     ) -> tuple[list[dict], list[tuple[str, str, str]], list[ProgressoUpsert], list[EventoEasterEgg]]:
         """
         Compara itens da API contra snapshots do banco.
@@ -1831,6 +774,11 @@ class MalTrackerCog(commands.Cog):
             anterior x atual de cada item, se deve disparar. Este método
             não conhece nenhum easter egg específico; só delega a decisão.
         """
+        # Item novo só é reportado se foi mexido depois da última verificação. A folga cobre
+        # diferença de relógio com a API e não duplica nada: depois de visto, o item já tem snapshot.
+        agora_utc = datetime.now(timezone.utc)
+        limite_novos = (desde - FOLGA_VERIFICACAO) if desde else agora_utc - timedelta(hours=1)
+
         novas:             list[dict]                 = []
         upserts:            list[tuple[str, str, str]] = []
         upserts_progresso:  list[ProgressoUpsert]       = []
@@ -1898,23 +846,20 @@ class MalTrackerCog(commands.Cog):
                     print(f"[MAL Tracker] [{username}] '{titulo}' ({tipo}/{item_id}) é novo (status={status_val}) mas fora dos status permitidos nesta checagem — não reportado.")
                     continue
                 try:
-                    agora_utc = datetime.now(timezone.utc)
                     dt = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
-                    diferenca_seg = (agora_utc - dt).total_seconds()
+                    recente = dt >= limite_novos
                 except Exception as e:
-                    print(f"[MAL Tracker] [{username}] ⚠️  Erro ao interpretar updated_at='{updated_at}' de '{titulo}' ({tipo}/{item_id}): {e}. Item NÃO reportado.")
+                    erros.registrar(e, f"[{username}] ⚠️  Erro ao interpretar updated_at='{updated_at}' de '{titulo}' ({tipo}/{item_id}). Item NÃO reportado.")
                     continue
-                if diferenca_seg <= 3600:
+                if recente:
                     print(f"[MAL Tracker] [{username}] ➕ Novo item detectado: '{titulo}' ({tipo}/{item_id}) status={status_val} — adicionado ao relatório.")
                     novas.append(self._montar_entrada(titulo, item_id, status, updated_at, tipo, capa_url, total_unidades))
                 else:
-                    # Item novo, mas com updated_at fora da janela de 1h — provavelmente o loop
-                    # atrasou (reinício do bot, hospedagem lenta, etc.) e a mudança real já
-                    # tinha acontecido há mais tempo. Fica registrado no banco (upsert acima),
-                    # mas não é reportado no chat. Logamos para não ficar um "sumiço" silencioso.
+                    # Novo pro banco, mas mexido antes da última verificação (ex.: item antigo
+                    # que voltou aos mais recentes). Fica registrado (upsert acima), sem card.
                     print(
                         f"[MAL Tracker] [{username}] ⏭️  '{titulo}' ({tipo}/{item_id}) é novo mas updated_at "
-                        f"tem {diferenca_seg/60:.0f} min (> 60 min) — fora da janela do loop horário, NÃO reportado."
+                        f"({updated_at}) é anterior à última verificação — NÃO reportado."
                     )
                 continue
 
@@ -2087,23 +1032,25 @@ class MalTrackerCog(commands.Cog):
 
     async def _detectar_mudancas_usuario(
         self, username: str
-    ) -> tuple[dict[str, list[dict]], list[EventoEasterEgg]]:
+    ) -> list[EventoEasterEgg]:
         """
         Busca os itens recentes de um usuário, compara com os snapshots do banco
-        e persiste as atualizações. Retorna (mudanças brutas, eventos_easter_egg):
-          - mudanças brutas, sem filtro de guild, para que cada guild aplique
-            seus próprios filtros depois;
-          - eventos de easter egg (ver EasterEggManager, cogs/mal_easter_eggs.py)
-            disparados neste ciclo — cada easter egg registrado decide por
-            conta própria se aplica a anime, mangá ou ambos.
+        e persiste as atualizações. As mudanças vão para a fila de cards de cada guild
+        do usuário (já com os filtros dela), de onde _coletar_mudancas as lê.
 
-        Chamado UMA VEZ por usuário por ciclo — garante que todas as guilds
-        recebem o mesmo conjunto de mudanças/eventos antes de qualquer snapshot
-        ser atualizado.
+        Retorna os eventos de easter egg (ver EasterEggManager, cogs/mal_easter_eggs.py)
+        disparados neste ciclo — cada easter egg registrado decide por conta própria se
+        aplica a anime, mangá ou ambos.
         """
-        if username in self._sync_em_andamento:
-            print(f"[MAL Tracker] '{username}' em sync inicial, pulando loop horário.")
-            return {}, []
+        # Lista sem sync inicial concluído não é comparada: todo item antigo pareceria
+        # novo e contaria inteiro no mês. (Re)dispara o sync e segue só com a outra.
+        estado = carregar_estado_sync(username)
+        pendentes = [t for t in ("anime", "manga") if t not in estado]
+        if pendentes:
+            print(f"[MAL Tracker] '{username}': sync inicial pendente ({', '.join(pendentes)}), lista(s) pulada(s) neste ciclo.")
+            self._iniciar_sync(username)
+            if len(pendentes) == 2:
+                return []
 
         snaps_anime = carregar_snapshots(username, "anime")
         snaps_manga = carregar_snapshots(username, "manga")
@@ -2112,12 +1059,18 @@ class MalTrackerCog(commands.Cog):
 
         # Resolve a fonte uma única vez por usuário (evita 2 consultas ao banco).
         fonte = carregar_fonte(username)
-        itens_anime = await self._buscar_lista(username, "anime", limite=LIMITE_LOOP, fonte=fonte)
-        itens_manga = await self._buscar_lista(username, "manga", limite=LIMITE_LOOP, fonte=fonte)
+        inicio = datetime.now(timezone.utc)
 
-        if itens_anime is None:
+        async def buscar(tipo: str) -> list[dict] | None:
+            if tipo not in estado:
+                return None
+            return await self._buscar_lista(username, tipo, limite=LIMITE_LOOP, fonte=fonte)
+
+        itens_anime, itens_manga = await asyncio.gather(buscar("anime"), buscar("manga"))
+
+        if itens_anime is None and "anime" in estado:
             print(f"[MAL Tracker] [{username}] ⚠️  Falha ao buscar animelist neste ciclo — nenhuma atualização de anime será detectada agora (ver erro acima).")
-        if itens_manga is None:
+        if itens_manga is None and "manga" in estado:
             print(f"[MAL Tracker] [{username}] ⚠️  Falha ao buscar mangalist neste ciclo — nenhuma atualização de mangá será detectada agora (ver erro acima).")
 
         # Passa todos os status — queremos detectar tudo aqui; o filtro é aplicado
@@ -2125,41 +1078,64 @@ class MalTrackerCog(commands.Cog):
         todos_status = TODOS_STATUS_ANIME + TODOS_STATUS_MANGA
 
         novas_anime, upserts_anime, upserts_progresso_anime, eventos_anime = self._processar_itens(
-            itens_anime or [], snaps_anime, progresso_anime, "anime", todos_status, username=username
+            itens_anime or [], snaps_anime, progresso_anime, "anime", todos_status, username=username,
+            desde=estado.get("anime"),
         )
         novas_manga, upserts_manga, upserts_progresso_manga, eventos_manga = self._processar_itens(
-            itens_manga or [], snaps_manga, progresso_manga, "manga", todos_status, username=username
+            itens_manga or [], snaps_manga, progresso_manga, "manga", todos_status, username=username,
+            desde=estado.get("manga"),
         )
 
         # Itens que o usuário apagou da lista (só quando a busca deu certo —
         # None = falha de API, nunca pode virar "tudo foi removido").
         # Cada item removido vira um card "Desfakelistou" no relatório.
+        removidos_anime: list[str] = []
         if itens_anime is not None:
             removidos_anime = self._detectar_removidos(itens_anime, snaps_anime, username, "anime")
             novas_anime.extend(await self._montar_entradas_removidos(removidos_anime, "anime"))
-            remover_itens(username, "anime", removidos_anime)
+        removidos_manga: list[str] = []
         if itens_manga is not None:
             removidos_manga = self._detectar_removidos(itens_manga, snaps_manga, username, "manga")
             novas_manga.extend(await self._montar_entradas_removidos(removidos_manga, "manga"))
-            remover_itens(username, "manga", removidos_manga)
 
-        # Persiste snapshots e progresso mensal DEPOIS de processar — todas as
-        # guilds já leram o estado anterior correto neste ponto (chamadas
-        # sequenciais no loop).
+        novas_anime.sort(key=lambda x: x["updated_at"])
+        novas_manga.sort(key=lambda x: x["updated_at"])
+
+        # Daqui até o fim não há await, e a fila vem ANTES dos snapshots: se o bot cair ou
+        # o banco falhar no meio, a mudança é detectada de novo em vez de sumir.
+        self._enfileirar_mudancas(username, {"anime": novas_anime, "manga": novas_manga})
+        remover_itens(username, "anime", removidos_anime)
+        remover_itens(username, "manga", removidos_manga)
         salvar_snapshots_em_lote(username, "anime", upserts_anime)
         salvar_snapshots_em_lote(username, "manga", upserts_manga)
         salvar_progresso_mensal_em_lote(username, "anime", upserts_progresso_anime)
         salvar_progresso_mensal_em_lote(username, "manga", upserts_progresso_manga)
 
-        novas_anime.sort(key=lambda x: x["updated_at"])
-        novas_manga.sort(key=lambda x: x["updated_at"])
+        # Só quando a busca deu certo: após uma falha, o próximo ciclo cobre o intervalo todo.
+        if itens_anime is not None:
+            registrar_verificacao(username, "anime", inicio)
+        if itens_manga is not None:
+            registrar_verificacao(username, "manga", inicio)
 
         total = len(novas_anime) + len(novas_manga)
         if total:
             print(f"[MAL Tracker] '{username}': {len(novas_anime)} anime, {len(novas_manga)} mangá detectados.")
 
-        eventos_easter_egg = eventos_anime + eventos_manga
-        return {"anime": novas_anime, "manga": novas_manga}, eventos_easter_egg
+        return eventos_anime + eventos_manga
+
+    def _enfileirar_mudancas(self, username: str, mudancas: dict[str, list[dict]]):
+        """Aplica os filtros de cada guild do usuário e põe o que passou na fila de cards."""
+        if not mudancas["anime"] and not mudancas["manga"]:
+            return
+        por_guild: dict[int, list[dict]] = {}
+        for guild_id in guilds_do_usuario(username):
+            if not get_config(guild_id, "canal_mal"):
+                continue   # sem canal não há relatório; não acumula
+            filtrado = self._filtrar_mudancas_para_guild(
+                mudancas, carregar_filtros(guild_id), contexto=f"{username}@guild:{guild_id}"
+            )
+            por_guild[guild_id] = filtrado.get("anime", []) + filtrado.get("manga", [])
+        enfileirar_cards(username, por_guild)
 
     def _filtrar_mudancas_para_guild(
         self,
@@ -2204,9 +1180,9 @@ class MalTrackerCog(commands.Cog):
         ciclo, a recompensa (`recompensa`) e a origem (`origem_quest`), para o card de
         "Completou" mostrar "+X flingers" ao lado da nota e o emoji da origem.
 
-        Trabalha em cópias: o cache de mudanças é compartilhado entre guilds, e a
-        recompensa só vale para a guild em que a quest foi aceita. Também marca a quest como
-        `exibida`, para ela não ser anunciada de novo à parte no fim do ciclo.
+        A recompensa só vale para a guild em que a quest foi aceita. O item leva junto o
+        registro da quest (`quest_paga`), que _enviar_relatorio marca como `exibida` só depois
+        de o card sair: se o envio falhar, a recompensa é anunciada à parte no fim do ciclo.
         """
         if not self._quests_ciclo and not self._abandonos_ciclo:
             return mudancas
@@ -2218,8 +1194,7 @@ class MalTrackerCog(commands.Cog):
                 chave = (usuario.lower(), tipo, str(item["item_id"]), guild_id)
                 quest = self._quests_ciclo.get(chave)
                 if quest and item.get("status") == "completed":
-                    quest["exibida"] = True
-                    item = {**item, "recompensa": quest["recompensa"],
+                    item = {**item, "recompensa": quest["recompensa"], "quest_paga": quest,
                             "origem_quest": quest.get("origem")}
                 else:
                     # dropou um item que tinha quest/pedido/raid/roleta: ela foi abandonada
@@ -2232,34 +1207,18 @@ class MalTrackerCog(commands.Cog):
             novos[tipo] = lista
         return {**mudancas, **novos}
 
-    async def _coletar_mudancas(self, guild_id: int) -> dict[str, dict[str, list[dict]]]:
+    def _coletar_mudancas(self, guild_id: int) -> dict[str, dict[str, list[dict]]]:
         """
-        Aplica os filtros desta guild sobre o cache de mudanças do ciclo atual.
-        A detecção já foi feita antes por _detectar_mudancas_usuario.
+        Cards a enviar nesta guild, por usuário: os detectados neste ciclo e os que não
+        puderam ser enviados em ciclos anteriores.
         """
         resultado: dict[str, dict[str, list[dict]]] = {}
-        usuarios = carregar_usuarios(guild_id)
-        filtros  = carregar_filtros(guild_id)
-
-        if not usuarios:
-            print(f"[MAL Tracker] Guild {guild_id}: nenhum usuário monitorado.")
-            return resultado
-
-        for usuario in usuarios:
-            mudancas_brutas = self._cache_mudancas_ciclo.get(usuario)
-            if not mudancas_brutas:
-                continue
-            total_bruto = len(mudancas_brutas.get("anime", [])) + len(mudancas_brutas.get("manga", []))
-            filtrado = self._filtrar_mudancas_para_guild(mudancas_brutas, filtros, contexto=f"{usuario}@guild:{guild_id}")
-            if filtrado:
-                total_filtrado = len(filtrado.get("anime", [])) + len(filtrado.get("manga", []))
-                if total_filtrado < total_bruto:
-                    print(f"[MAL Tracker] [{usuario}@guild:{guild_id}] {total_bruto - total_filtrado} de {total_bruto} mudança(s) descartada(s) pelos filtros da guild.")
-                resultado[usuario] = self._anexar_recompensas(filtrado, usuario, guild_id)
-            elif total_bruto:
-                print(f"[MAL Tracker] [{usuario}@guild:{guild_id}] todas as {total_bruto} mudança(s) foram descartadas pelos filtros da guild — nada será reportado.")
-
-        return resultado
+        for usuario, item in carregar_cards_pendentes(guild_id):
+            resultado.setdefault(usuario, {"anime": [], "manga": []})[item["tipo"]].append(item)
+        return {
+            usuario: self._anexar_recompensas(mudancas, usuario, guild_id)
+            for usuario, mudancas in resultado.items()
+        }
 
     # ──────────────────────────────────────────
     #  Formatação do relatório (cards visuais)
@@ -2280,16 +1239,24 @@ class MalTrackerCog(commands.Cog):
             else:
                 detalhes.append(f"Nota: {item['score']}/10")
         else:
-            if item["tipo"] == "anime":
-                if item["status"] == "watching" or item.get("rewatching"):
-                    ep = item.get("episodios", 0)
-                    progresso = f"EP {ep} de {total}" if total > 0 else f"EP {ep}"
-                    detalhes.append(f"Reassistindo · {progresso}" if item.get("rewatching") else progresso)
-            else:
-                if item["status"] == "reading" or item.get("rereading"):
-                    cap = item.get("capitulos", 0)
-                    progresso = f"Cap {cap} de {total}" if total > 0 else f"Cap {cap}"
-                    detalhes.append(f"Relendo · {progresso}" if item.get("rereading") else progresso)
+            anime = item["tipo"] == "anime"
+            atual = item.get("episodios" if anime else "capitulos", 0)
+            relendo = item.get("rewatching" if anime else "rereading")
+
+            progresso = f"{'EP' if anime else 'Cap'} {atual}"
+            # mangá em lançamento não tem total: usa o último capítulo publicado
+            total = total or item.get("ultimo_cap") or 0
+            if total > 0:
+                progresso += f" de {total}"
+
+            if item["status"] == "dropped" or (item["status"] == "on_hold" and not relendo):
+                if atual:
+                    detalhes.append(progresso)
+            elif relendo:
+                detalhes.append(f"{'Reassistindo' if anime else 'Relendo'} · {progresso}")
+            elif item["status"] in ("watching", "reading"):
+                detalhes.append(progresso)
+
             if item["score"] > 0:
                 detalhes.append(f"Nota: {item['score']}/10")
 
@@ -2312,8 +1279,104 @@ class MalTrackerCog(commands.Cog):
         except Exception:
             return ""
 
+    async def _id_mu_via_mangabaka(self, session, item_id: str, timeout) -> int | None:
+        """Converte o ID do MAL/AniList no ID do MangaUpdates usando o MangaBaka."""
+        if item_id.startswith("al-"):
+            url = f"https://api.mangabaka.org/v1/source/anilist/{item_id[3:]}"
+        else:
+            url = f"https://api.mangabaka.org/v1/source/my-anime-list/{item_id}"
+
+        def procurar(dado):
+            if isinstance(dado, dict):
+                fonte = dado.get("manga_updates")
+                if isinstance(fonte, dict) and fonte.get("id"):
+                    return fonte["id"]
+                dado = list(dado.values())
+            if isinstance(dado, list):
+                for filho in dado:
+                    achado = procurar(filho)
+                    if achado:
+                        return achado
+            return None
+
+        try:
+            async with session.get(url, timeout=timeout) as resp:
+                resp.raise_for_status()
+                mu_id = procurar(await resp.json())
+            if mu_id is None:
+                print(f"[MAL Tracker] MangaBaka sem ID do MangaUpdates para {item_id}.")
+                return None
+            # O ID costuma vir em base 36 (o mesmo da URL do MangaUpdates)
+            return mu_id if isinstance(mu_id, int) else int(mu_id, 36)
+        except Exception as e:
+            erros.registrar(e, f"MangaBaka falhou para {item_id}")
+            return None
+
+    async def _obter_ultimo_capitulo(self, item_id: str, titulo: str) -> int | None:
+        """Capítulo mais recente no MangaUpdates, com cache de MU_VALIDADE."""
+        with conectar_mu() as conn:
+            row = conn.execute(
+                "SELECT series_id, ultimo, consultado_em FROM mu_capitulos WHERE item_id = ?",
+                (item_id,),
+            ).fetchone()
+        series_id, ultimo, consultado = row or (None, None, None)
+        agora = datetime.now(timezone.utc)
+        if consultado and agora - datetime.fromisoformat(consultado) < MU_VALIDADE:
+            return ultimo
+
+        try:
+            session = await self._get_session_anilist()  # sessão sem o header do MAL
+            timeout = aiohttp.ClientTimeout(total=15)
+
+            if series_id is None:
+                series_id = await self._id_mu_via_mangabaka(session, item_id, timeout)
+
+            if series_id is None:
+                async with session.post(
+                    f"{MU_API}/series/search", json={"search": titulo}, timeout=timeout
+                ) as resp:
+                    resp.raise_for_status()
+                    resultados = (await resp.json()).get("results", [])
+
+                alvo = _normalizar_titulo(titulo)
+                for r in resultados:
+                    rec = r.get("record", {})
+                    nomes = (rec.get("title"), r.get("hit_title"))
+                    if rec.get("type") != "Novel" and any(
+                        _normalizar_titulo(n) == alvo for n in nomes
+                    ):
+                        series_id = rec.get("series_id")
+                        break
+                await asyncio.sleep(1)
+
+            if series_id is not None:
+                async with session.get(f"{MU_API}/series/{series_id}", timeout=timeout) as resp:
+                    resp.raise_for_status()
+                    ultimo = (await resp.json()).get("latest_chapter") or None
+        except Exception as e:
+            erros.registrar(e, f"MangaUpdates falhou para '{titulo}'")
+            return ultimo  # usa o valor antigo, se houver
+
+        if not ultimo:
+            print(f"[MAL Tracker] Sem último capítulo para '{titulo}' (item {item_id}, série MU {series_id}).")
+
+        with conectar_mu() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO mu_capitulos VALUES (?, ?, ?, ?)",
+                (item_id, series_id, ultimo, agora.isoformat()),
+            )
+        return ultimo
+
     async def _montar_item_visual(self, item: dict) -> dict:
         """Converte uma entrada de mudança em dados prontos para o card (com capa já baixada)."""
+        if (item["tipo"] == "manga" and not item.get("total_unidades")
+                and not item.get("so_nota") and not item.get("removido")
+                and (item["status"] == "reading" or item.get("rereading")
+                     or (item["status"] in ("dropped", "on_hold") and item.get("capitulos")))):
+            ultimo = await self._obter_ultimo_capitulo(item["item_id"], item["titulo"])
+            if ultimo and ultimo >= item.get("capitulos", 0):
+                item = {**item, "ultimo_cap": ultimo}
+
         if item.get("removido"):
             icone, label = "removed", "Desfakelistou"
         elif item.get("so_nota"):
@@ -2336,7 +1399,7 @@ class MalTrackerCog(commands.Cog):
                 try:
                     selo = await quest_cog.selo_da_origem(item.get("origem_quest"))
                 except Exception as e:
-                    print(f"[MAL Tracker] ⚠️  Não consegui obter o selo da quest: {e}")
+                    erros.registrar(e, "Não consegui obter o selo da quest")
 
         return {
             "icone":     icone,
@@ -2348,93 +1411,84 @@ class MalTrackerCog(commands.Cog):
             "selo":      selo,
         }
 
-    async def _gerar_arquivos_usuario(self, usuario: str, dados: dict[str, list[dict]]) -> list[tuple[discord.File, tuple[int, int, int]]]:
-        """
-        Gera as imagens (uma para cada lote de até ITENS_POR_IMAGEM atividades)
-        para um único usuário, misturando anime e mangá em ordem cronológica.
-        Se o usuário tiver mais de ITENS_POR_IMAGEM atualizações, gera múltiplas
-        imagens — cada uma vira uma mensagem separada depois.
+    async def _gerar_imagem_atividades(
+        self, usuario: str, avatar_bytes: bytes | None, lote: list[dict], sufixo_subtitulo: str = ""
+    ) -> bytes:
+        """Gera o PNG de um lote de até ITENS_POR_IMAGEM atividades de um usuário."""
+        itens_visuais = [await self._montar_item_visual(item) for item in lote]
 
-        Retorna pares (arquivo, cor) — a cor é usada para colorir a borda do
-        embed que envolve a imagem (ver _enviar_relatorio).
-        """
-        combinados = []
-        for item in dados.get("anime", []):
-            combinados.append(item)
-        for item in dados.get("manga", []):
-            combinados.append(item)
-        combinados.sort(key=lambda x: x.get("updated_at", ""))
+        tem_manga = any(i["tipo"] == "manga" for i in lote)
+        tem_anime = any(i["tipo"] == "anime" for i in lote)
+        plataforma = nome_fonte(carregar_fonte(usuario))
+        if tem_anime and tem_manga:
+            cor, rotulo = COR_ANIME, "Anime & Mangá"
+        elif tem_manga:
+            cor, rotulo = COR_MANGA, "Mangá"
+        else:
+            cor, rotulo = COR_ANIME, "Anime"
 
-        if not combinados:
-            return []
+        # Em thread: desenhar o card é pesado e travaria o bot inteiro enquanto roda.
+        return await asyncio.to_thread(
+            gerar_imagem_lote, usuario, avatar_bytes, itens_visuais, cor,
+            f"{plataforma} · {rotulo}{sufixo_subtitulo}",
+        )
 
-        # Avatar só do cache (definido via /mal_avatar); None → placeholder no card.
-        avatar_bytes = carregar_avatar(usuario)
-
-        arquivos: list[tuple[discord.File, tuple[int, int, int]]] = []
-        lotes = [combinados[i:i + ITENS_POR_IMAGEM] for i in range(0, len(combinados), ITENS_POR_IMAGEM)]
-
-        for indice, lote in enumerate(lotes, start=1):
-            itens_visuais = [await self._montar_item_visual(item) for item in lote]
-
-            tem_manga = any(i["tipo"] == "manga" for i in lote)
-            tem_anime = any(i["tipo"] == "anime" for i in lote)
-            plataforma = nome_fonte(carregar_fonte(usuario))
-            if tem_anime and tem_manga:
-                cor = COR_ANIME
-                subtitulo = f"{plataforma} · Anime & Mangá"
-            elif tem_manga:
-                cor = COR_MANGA
-                subtitulo = f"{plataforma} · Mangá"
-            else:
-                cor = COR_ANIME
-                subtitulo = f"{plataforma} · Anime"
-
-            if len(lotes) > 1:
-                subtitulo += f" ({indice}/{len(lotes)})"
-
-            png_bytes = gerar_imagem_lote(usuario, avatar_bytes, itens_visuais, cor, subtitulo)
-            buffer = BytesIO(png_bytes)
-            buffer.seek(0)
-            sufixo = f"_{indice}" if len(lotes) > 1 else ""
-            arquivos.append((discord.File(buffer, filename=f"mal_{usuario}{sufixo}.png"), cor))
-
-        return arquivos
+    async def _enviar_cabecalho(self, canal: discord.TextChannel, mudancas: dict, total_itens: int):
+        """Card de abertura do relatório. É só decorativo: se falhar, os cards seguem sem ele."""
+        try:
+            agora = datetime.now(BRASILIA).strftime("%d/%m/%Y %H:%M")
+            png = await asyncio.to_thread(gerar_imagem_cabecalho, total_itens, len(mudancas), agora)
+            await canal.send(file=discord.File(BytesIO(png), filename="mal_cabecalho.png"))
+        except discord.Forbidden:
+            raise
+        except Exception as e:
+            erros.registrar(e, f"Erro ao enviar o cabeçalho no canal #{canal}")
 
     async def _enviar_relatorio(self, canal: discord.TextChannel, mudancas: dict) -> int:
         """
         Envia o relatório: um card de cabeçalho (no mesmo estilo visual dos cards
         de atualização) seguido de uma mensagem por lote de até ITENS_POR_IMAGEM
-        atualizações de cada usuário, como anexo de imagem direto (sem embed).
+        atualizações de cada usuário (anime e mangá misturados, em ordem cronológica).
+
+        Cada lote sai da fila de pendentes só depois de enviado; o que falhar é tentado
+        de novo no próximo ciclo. Retorna quantas atualizações foram enviadas.
         """
-        if not mudancas:
-            return 0
-
-        agora = datetime.now(BRASILIA).strftime("%d/%m/%Y %H:%M")
         total_itens = sum(len(v["anime"]) + len(v["manga"]) for v in mudancas.values())
-
-        cabecalho_png = gerar_imagem_cabecalho(total_itens, len(mudancas), agora)
-        buffer = BytesIO(cabecalho_png)
-        buffer.seek(0)
-        await canal.send(file=discord.File(buffer, filename="mal_cabecalho.png"))
+        enviados = 0
+        cabecalho_tentado = False
 
         for usuario, dados in mudancas.items():
-            try:
-                arquivos = await self._gerar_arquivos_usuario(usuario, dados)
-            except Exception as e:
-                print(f"[MAL Tracker] ❌ Erro ao gerar imagens de '{usuario}': {e}")
-                traceback.print_exc()
-                continue
+            itens = sorted(dados["anime"] + dados["manga"], key=lambda x: x.get("updated_at", ""))
+            lotes = [itens[i:i + ITENS_POR_IMAGEM] for i in range(0, len(itens), ITENS_POR_IMAGEM)]
+            # Avatar só do cache (definido via /mal_avatar); None → placeholder no card.
+            avatar_bytes = carregar_avatar(usuario)
 
-            for arquivo, _cor in arquivos:
+            for indice, lote in enumerate(lotes, start=1):
+                varios = len(lotes) > 1
                 try:
-                    await canal.send(file=arquivo)
+                    png = await self._gerar_imagem_atividades(
+                        usuario, avatar_bytes, lote, f" ({indice}/{len(lotes)})" if varios else ""
+                    )
+                    # Só depois de haver um card pronto: evita um cabeçalho sozinho no canal.
+                    if not cabecalho_tentado:
+                        cabecalho_tentado = True
+                        await self._enviar_cabecalho(canal, mudancas, total_itens)
+                    nome = f"mal_{usuario}{f'_{indice}' if varios else ''}.png"
+                    await canal.send(file=discord.File(BytesIO(png), filename=nome))
+                except discord.Forbidden:
+                    raise   # sem permissão no canal: os demais lotes falhariam igual
                 except Exception as e:
-                    print(f"[MAL Tracker] ❌ Erro ao enviar imagem '{arquivo.filename}' de '{usuario}' no canal #{canal}: {e}")
-                    traceback.print_exc()
+                    erros.registrar(e, f"Erro ao gerar/enviar card de '{usuario}' no canal #{canal} — nova tentativa no próximo ciclo")
+                    continue
+
+                for item in lote:
+                    if item.get("quest_paga"):
+                        item["quest_paga"]["exibida"] = True
+                remover_cards_pendentes([item["pendente_id"] for item in lote])
+                enviados += len(lote)
                 await asyncio.sleep(0.3)
 
-        return total_itens
+        return enviados
 
     # ──────────────────────────────────────────
     #  Loop principal
@@ -2443,6 +1497,32 @@ class MalTrackerCog(commands.Cog):
     @tasks.loop(hours=1)
     async def monitorar_loop(self):
         await self.bot.wait_until_ready()
+        async with self._lock_ciclo:
+            await self._executar_ciclo(carregar_todos_usuarios())
+
+    @property
+    def ciclo_em_andamento(self) -> bool:
+        return self._lock_ciclo.locked()
+
+    async def verificar_guild(self, guild_id: int) -> int | None:
+        """
+        Verificação manual (/mal_relatorio) dos perfis de uma guild. Retorna quantas
+        atualizações foram enviadas nela, ou None se o envio falhou.
+        """
+        async with self._lock_ciclo:
+            totais = await self._executar_ciclo(carregar_usuarios(guild_id))
+        return totais.get(guild_id)
+
+    async def _executar_ciclo(self, usuarios: list[str]) -> dict[int, int]:
+        """
+        Ciclo completo (detecção → recompensas → relatórios) para `usuarios`. Chame
+        sempre com _lock_ciclo. Todas as guilds são percorridas mesmo na verificação
+        manual: a detecção atualiza os snapshots, que são globais, então quem não
+        recebesse a mudança agora não a receberia mais.
+
+        Retorna { guild_id: atualizações enviadas }; guild cujo envio falhou fica de fora.
+        """
+        totais: dict[int, int] = {}
         print(f"[MAL Tracker] Verificando atualizações... ({datetime.now().strftime('%H:%M:%S')})")
 
         # ── Fase 1: detecção — uma chamada por usuário único, sem duplicar ────
@@ -2456,21 +1536,25 @@ class MalTrackerCog(commands.Cog):
         # tratada, então ISSO faria o bot parar de mandar relatório pra TODO
         # MUNDO, silenciosamente, até reiniciar. É o suspeito nº 1 de usuários
         # "sumindo" do relatório sem nenhum erro visível.
-        todos_usuarios = carregar_todos_usuarios()
-        self._cache_mudancas_ciclo = {}
+        descartar_cards_vencidos()
         self._cache_eventos_easter_eggs = {}
-        for username in todos_usuarios:
-            try:
-                mudancas, eventos = await self._detectar_mudancas_usuario(username)
-                self._cache_mudancas_ciclo[username] = mudancas
-                self._cache_eventos_easter_eggs[username] = eventos
-            except Exception as e:
-                print(f"[MAL Tracker] ❌ Erro ao detectar mudanças de '{username}' — usuário pulado neste ciclo: {e}")
-                traceback.print_exc()
-                self._cache_mudancas_ciclo[username] = {}
-                self._cache_eventos_easter_eggs[username] = []
+        por_fonte: dict[str, list[str]] = {}
+        for username in usuarios:
+            por_fonte.setdefault(carregar_fonte(username), []).append(username)
 
-            await asyncio.sleep(0.3)  # pausa de cortesia pro rate limit da API do MAL
+        async def detectar(da_fonte: list[str]):
+            for username in da_fonte:
+                try:
+                    self._cache_eventos_easter_eggs[username] = await self._detectar_mudancas_usuario(username)
+                except Exception as e:
+                    erros.registrar(e, f"Erro ao detectar mudanças de '{username}' — usuário pulado neste ciclo")
+                    self._cache_eventos_easter_eggs[username] = []
+                await asyncio.sleep(PAUSA_USUARIO)
+
+        # MAL e AniList são APIs diferentes, com limites separados: uma não espera a outra
+        inicio_deteccao = time.monotonic()
+        await asyncio.gather(*[detectar(da_fonte) for da_fonte in por_fonte.values()])
+        print(f"[MAL Tracker] {len(usuarios)} usuário(s) verificado(s) em {time.monotonic() - inicio_deteccao:.0f}s.")
 
         # ── Fase 1.5: recompensas — paga ANTES de montar os cards ────────────
         # Com os snapshots já atualizados, cada cog de COGS_DE_RECOMPENSA (quests e raids, anime e mangá)
@@ -2489,8 +1573,7 @@ class MalTrackerCog(commands.Cog):
             try:
                 pagas_ciclo.extend(await getattr(cog_recompensa, metodo)())
             except Exception as e:
-                print(f"[MAL Tracker] ❌ Erro ao conferir {nome_cog} antes do relatório: {e}")
-                traceback.print_exc()
+                erros.registrar(e, f"Erro ao conferir {nome_cog} antes do relatório")
 
         for q in pagas_ciclo:
             chave = (str(q["mal_username"]).lower(), q.get("tipo") or "anime",
@@ -2519,13 +1602,15 @@ class MalTrackerCog(commands.Cog):
                     print(f"[MAL Tracker] ⚠️  Canal {canal_id} não encontrado na guild {guild.name}.")
                     return
 
-                mudancas = await self._coletar_mudancas(guild.id)
+                mudancas = self._coletar_mudancas(guild.id)
                 if mudancas:
-                    await self._enviar_relatorio(canal, mudancas)
-                    total_anime = sum(len(v["anime"]) for v in mudancas.values())
-                    total_manga = sum(len(v["manga"]) for v in mudancas.values())
-                    print(f"[MAL Tracker] ✅ {guild.name}: {total_anime} anime, {total_manga} mangá — {len(mudancas)} usuário(s).")
+                    total = sum(len(v["anime"]) + len(v["manga"]) for v in mudancas.values())
+                    enviados = await self._enviar_relatorio(canal, mudancas)
+                    if enviados:
+                        totais[guild.id] = enviados
+                    print(f"[MAL Tracker] {'✅' if enviados == total else '⚠️ '} {guild.name}: {enviados} de {total} atualização(ões) enviada(s) — {len(mudancas)} usuário(s).")
                 else:
+                    totais[guild.id] = 0
                     print(f"[MAL Tracker] Guild '{guild.name}': nenhuma atualização.")
 
                 # Easter eggs (ver cogs/mal_easter_eggs.py) — disparam
@@ -2535,8 +1620,7 @@ class MalTrackerCog(commands.Cog):
                     for evento in self._cache_eventos_easter_eggs.get(usuario, []):
                         await self._easter_eggs.enviar(canal, evento)
             except Exception as e:
-                print(f"[MAL Tracker] ❌ Erro ao processar guild '{guild.name}': {e}")
-                traceback.print_exc()
+                erros.registrar(e, f"Erro ao processar guild '{guild.name}'")
 
         await asyncio.gather(*[processar_guild(guild) for guild in self.bot.guilds])
 
@@ -2558,13 +1642,13 @@ class MalTrackerCog(commands.Cog):
                 try:
                     await cog_anuncio.anunciar_pagas(grupo)
                 except Exception as e:
-                    print(f"[MAL Tracker] ❌ Erro ao anunciar recompensas sem card ({nome_cog}): {e}")
-                    traceback.print_exc()
+                    erros.registrar(e, f"Erro ao anunciar recompensas sem card ({nome_cog})")
 
         # Fim do ciclo: snapshots atualizados e relatório já postado. Avisa os outros cogs
         # (QuestCog, RaidCog, MangaQuestCog e MangaRaidCog conferem agora, para a recompensa
         # sair junto com o card de atualização em vez de esperar o relógio próprio deles).
         self.bot.dispatch("mal_ciclo_concluido")
+        return totais
 
     @monitorar_loop.error
     async def monitorar_loop_error(self, error: Exception):
@@ -2575,35 +1659,46 @@ class MalTrackerCog(commands.Cog):
         passar despercebido, e reiniciamos o loop manualmente pra não deixar o
         monitoramento morto até o próximo restart do bot.
         """
-        print(f"[MAL Tracker] 🚨 ERRO FATAL no monitorar_loop — o loop seria interrompido: {error}")
-        traceback.print_exc()
-        if not self.monitorar_loop.is_running():
-            print("[MAL Tracker] 🔁 Reiniciando monitorar_loop automaticamente após o erro fatal.")
-            self.monitorar_loop.restart()
+        erros.registrar(error, "erro fatal no monitorar_loop (reinicia em 60s)")
+        # Sem checar is_running(): o discord.py chama este handler com a task ainda viva,
+        # então ele é sempre True aqui. A pausa evita reinícios em sequência se o erro persistir.
+        await asyncio.sleep(60)
+        print("[MAL Tracker] 🔁 Reiniciando monitorar_loop automaticamente após o erro fatal.")
+        self.monitorar_loop.restart()
 
     @monitorar_loop.before_loop
     async def antes_do_loop(self):
         await self.bot.wait_until_ready()
         print("[MAL Tracker] Boot — verificando usuários sem sync completo...")
         todos = carregar_todos_usuarios()
-        # Dispara sync completo em background para quem ainda não tem snapshots.
+        # Dispara sync completo em background para quem ainda não terminou o seu.
         # Cada sync pode levar horas (rate limiting), então roda como task separada.
         for username in todos:
-            if not usuario_tem_snapshots(username):
-                asyncio.create_task(self._sincronizar_usuario_completo(username))
+            if len(carregar_estado_sync(username)) < 2:
+                self._iniciar_sync(username)
             else:
                 print(f"[MAL Tracker] '{username}' já sincronizado.")
-        print("[MAL Tracker] Primeiro relatório em 1 hora.")
 
     # ──────────────────────────────────────────
     #  Comandos — cadastro
     # ──────────────────────────────────────────
 
+    @staticmethod
+    def _texto_segunda_conta(dono: discord.abc.User, conta: str, proprio: bool) -> str:
+        if not proprio:
+            return f"{dono.mention} já tem a conta **{conta}** cadastrada neste servidor. Nada foi alterado."
+        return (
+            f"Você já tem a conta **{conta}** cadastrada neste servidor. Nada foi alterado.\n\n"
+            "• **Está cadastrando a conta de outra pessoa?** Use o comando de novo e mencione o dono "
+            "no campo `usuario`.\n"
+            f"• **{conta} não é sua?** Peça a um administrador para corrigir com `/mal_vincular`."
+        )
+
     @app_commands.command(name="mal_entrar", description="Adiciona seu usuário do MAL ou do AniList ao monitoramento.")
     @app_commands.describe(
         username="Nome de usuário no MAL/AniList",
         fonte="Onde sua lista está hospedada (padrão: MyAnimeList)",
-        usuario="Dono da conta no Discord (padrão: você)",
+        usuario="Dono da conta no Discord. Preencha se a conta NÃO for sua (padrão: você)",
     )
     @app_commands.choices(fonte=[
         app_commands.Choice(name="MyAnimeList", value=FONTE_MAL),
@@ -2658,6 +1753,23 @@ class MalTrackerCog(commands.Cog):
             )
             return
 
+        async def recusar_segunda_conta(conta: str):
+            await interaction.followup.send(
+                view=MalEntradaView(
+                    username,
+                    "Só é permitida uma conta por pessoa",
+                    self._texto_segunda_conta(dono, conta, proprio=dono.id == interaction.user.id),
+                    False,
+                    fonte=fonte,
+                ),
+                ephemeral=True,
+            )
+
+        conta_atual = conta_do_discord(guild_id, discord_id)
+        if conta_atual:
+            await recusar_segunda_conta(conta_atual)
+            return
+
         # Snapshots e avatares são chaveados só por username: o mesmo nome em
         # fontes diferentes (MAL x AniList) misturaria os dados. Bloqueia.
         fonte_existente = fonte_cadastrada(username)
@@ -2691,13 +1803,16 @@ class MalTrackerCog(commands.Cog):
             )
             return
 
-        salvar_usuario(guild_id, username, fonte, discord_id)
+        if not salvar_usuario(guild_id, username, fonte, discord_id):
+            # Outro cadastro (da pessoa ou da conta) entrou durante a validação acima.
+            await recusar_segunda_conta(conta_do_discord(guild_id, discord_id) or username)
+            return
         await self._avatar_padrao_do_discord(username, dono)
 
         # Se for a primeira vez deste username em qualquer guild, dispara sync completo.
-        sincronizando = not usuario_tem_snapshots(username)
+        sincronizando = len(carregar_estado_sync(username)) < 2
         if sincronizando:
-            asyncio.create_task(self._sincronizar_usuario_completo(username))
+            self._iniciar_sync(username)
         titulo = "Perfil adicionado ao monitoramento"
         descricao = "O cadastro foi salvo com sucesso."
 
@@ -2768,6 +1883,52 @@ class MalTrackerCog(commands.Cog):
         view = MalSairConfirmView(self, guild_id, username_real, interaction.user.id)
         await interaction.response.send_message(view=view, ephemeral=True)
 
+    @app_commands.command(
+        name="mal_vincular",
+        description="[Admin] Troca o dono (usuário do Discord) de uma conta já monitorada."
+    )
+    @app_commands.describe(
+        username="Conta do MAL/AniList cadastrada neste servidor",
+        usuario="Novo dono da conta no Discord",
+    )
+    @app_commands.autocomplete(username=mal_sair_autocomplete)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def mal_vincular(self, interaction: discord.Interaction, username: str, usuario: discord.Member):
+        guild_id = interaction.guild_id
+
+        async def responder(texto: str):
+            await interaction.response.send_message(
+                texto, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            )
+
+        if usuario.bot:
+            await responder("⚠️ Não é possível vincular uma conta a um bot.")
+            return
+        nome = username.strip().lower()
+        conta = next((u for u in carregar_usuarios(guild_id) if u.lower() == nome), None)
+        if conta is None:
+            await responder(f"⚠️ `{username}` não está cadastrado neste servidor. Confira o nome com `/mal_lista`.")
+            return
+        anterior = dono_da_conta(guild_id, conta)
+        if anterior == usuario.id:
+            await responder(f"ℹ️ **{conta}** já está vinculada a {usuario.mention}.")
+            return
+        if not trocar_dono(guild_id, conta, usuario.id):
+            outra = conta_do_discord(guild_id, usuario.id, exceto=conta)
+            await responder(f"⚠️ {usuario.mention} já tem a conta **{outra}** neste servidor, e o limite é uma "
+                            "por pessoa. Nada foi alterado.")
+            return
+
+        de = f"<@{anterior}>" if anterior else "ninguém"
+        await responder(
+            f"✅ **{conta}** agora está vinculada a {usuario.mention} (antes: {de}).\n"
+            "A lista, o progresso e a foto dos cards continuam os mesmos; para trocar a foto, use "
+            "`/mal_avatar`. Quests e raids já aceitas continuam com quem aceitou."
+        )
+        print(f"[MAL Tracker] '{conta}' vinculada a {usuario.id} (antes: {anterior}) por {interaction.user} "
+              f"na guild {guild_id}.")
+
     @app_commands.command(name="mal_lista", description="Mostra todos os usuários sendo monitorados.")
     async def mal_lista(self, interaction: discord.Interaction):
         usuarios = carregar_usuarios(interaction.guild_id)
@@ -2825,9 +1986,9 @@ class MalTrackerCog(commands.Cog):
 
         try:
             img_bytes = await imagem.read()
-            icon_comprimido = recortar_e_comprimir_avatar(img_bytes, username_real)
+            icon_comprimido = await asyncio.to_thread(recortar_e_comprimir_avatar, img_bytes, username_real)
         except Exception as e:
-            print(f"[MAL Tracker] ❌ Erro ao processar imagem enviada para '{username_real}': {e}")
+            erros.registrar(e, f"Erro ao processar imagem enviada para '{username_real}'")
             await interaction.followup.send(
                 "❌ Não consegui processar essa imagem. Tente outro arquivo (png, jpg ou webp).",
                 ephemeral=True

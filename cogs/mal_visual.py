@@ -16,11 +16,13 @@ estilo visual sem depender do cog principal — evitando import circular, já
 que o cog importa o manager de easter eggs.
 """
 
+import functools
 import math
 import os
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from utils.erros import erros
 
 # Cor RGB usada em todo o módulo.
 Cor = tuple[int, int, int]
@@ -97,73 +99,126 @@ def _mascara_circular(tamanho: tuple[int, int]) -> Image.Image:
     return mask
 
 
-def _desenhar_icone_status(
-    draw: ImageDraw.ImageDraw,
-    tipo: str,
-    cx: float,
-    cy: float,
-    r: float,
-    cor: Cor,
-):
-    """
-    Desenha um ícone de status como forma vetorial simples, centrado em (cx, cy)
-    com "raio" r. Não depende de nenhuma fonte ter glifos de emoji — a maioria
-    das fontes do sistema (como DejaVu Sans) não tem cobertura de emoji colorido,
-    então desenhar as formas na mão garante que sempre vão aparecer corretamente.
-    """
-    espessura = max(2, int(r * 0.24))
+# Ícones de status. São desenhados à mão porque as fontes do sistema (como a DejaVu Sans) não
+# têm emoji. Cada função desenha em branco numa máscara de lado _ICONE_BASE; tamanho e posição
+# finais ficam por conta de _mascara_icone, então as medidas só importam entre si.
+_ICONE_BASE = 512
 
-    if tipo == "watching":
-        # Triângulo de "play"
-        draw.polygon(
-            [(cx - r * 0.6, cy - r * 0.85), (cx - r * 0.6, cy + r * 0.85), (cx + r * 0.9, cy)],
-            fill=cor,
-        )
-    elif tipo == "reading":
-        # Livro aberto: retângulo com "lombada" central
-        draw.rounded_rectangle(
-            (cx - r * 0.95, cy - r * 0.7, cx + r * 0.95, cy + r * 0.7),
-            radius=r * 0.18, outline=cor, width=espessura,
-        )
-        draw.line([(cx, cy - r * 0.7), (cx, cy + r * 0.7)], fill=cor, width=espessura)
-    elif tipo == "completed":
-        # Checkmark
-        draw.line(
-            [(cx - r * 0.8, cy + r * 0.05), (cx - r * 0.15, cy + r * 0.7), (cx + r * 0.9, cy - r * 0.7)],
-            fill=cor, width=espessura, joint="curve",
-        )
-    elif tipo == "on_hold":
-        # Duas barras (pausa)
-        largura_barra = max(2, int(r * 0.42))
-        draw.rounded_rectangle(
-            (cx - r * 0.75, cy - r * 0.85, cx - r * 0.75 + largura_barra, cy + r * 0.85),
-            radius=largura_barra * 0.3, fill=cor,
-        )
-        draw.rounded_rectangle(
-            (cx + r * 0.3, cy - r * 0.85, cx + r * 0.3 + largura_barra, cy + r * 0.85),
-            radius=largura_barra * 0.3, fill=cor,
-        )
-    elif tipo == "dropped":
-        # X
-        draw.line([(cx - r * 0.75, cy - r * 0.75), (cx + r * 0.75, cy + r * 0.75)], fill=cor, width=espessura)
-        draw.line([(cx - r * 0.75, cy + r * 0.75), (cx + r * 0.75, cy - r * 0.75)], fill=cor, width=espessura)
-    elif tipo == "plan":
-        # Três linhas (fila / planejado)
-        for dy in (-0.55, 0.0, 0.55):
-            draw.line(
-                [(cx - r * 0.85, cy + r * dy), (cx + r * 0.85, cy + r * dy)],
-                fill=cor, width=max(2, int(r * 0.22)),
-            )
-    elif tipo == "note":
-        # Estrela (mudança de nota)
-        pontos = []
-        for i in range(10):
-            angulo = -math.pi / 2 + i * math.pi / 5
-            raio = r if i % 2 == 0 else r * 0.45
-            pontos.append((cx + raio * math.cos(angulo), cy + raio * math.sin(angulo)))
-        draw.polygon(pontos, fill=cor)
-    else:
-        draw.ellipse((cx - r * 0.6, cy - r * 0.6, cx + r * 0.6, cy + r * 0.6), outline=cor, width=espessura)
+# Altura do ícone em relação à altura das letras maiúsculas do texto ao lado (1.0 = igual).
+_ICONE_ESCALA = 1.2
+# Largura reservada para o ícone, em relação à altura dele: fixa, para os textos de todas as
+# linhas começarem no mesmo lugar.
+_ICONE_COLUNA = 1.3
+
+
+def _traco(draw: ImageDraw.ImageDraw, pontos: list[tuple[float, float]], espessura: float, fill: int = 255):
+    """Linha com pontas e junções arredondadas."""
+    draw.line(pontos, fill=fill, width=int(espessura))
+    r = espessura / 2
+    for x, y in pontos:
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
+
+
+def _forma(draw: ImageDraw.ImageDraw, pontos: list[tuple[float, float]], raio: float):
+    """Polígono cheio com os cantos arredondados."""
+    draw.polygon(pontos, fill=255)
+    _traco(draw, pontos + pontos[:1], raio * 2)
+
+
+def _icone_play(d):
+    _forma(d, [(120, 70), (120, 442), (430, 256)], 36)
+
+
+def _icone_livro(d):
+    # duas páginas abertas, com um vão no lugar da lombada
+    for lado in (-1, 1):
+        topo = [(256 + lado * (18 + 212 * t), 118 - 48 * math.sin(math.pi * t)) for t in (i / 20 for i in range(21))]
+        base = [(x, y + 300) for x, y in reversed(topo)]
+        d.polygon(topo + base, fill=255)
+
+
+def _icone_check(d):
+    _traco(d, [(70, 270), (200, 400), (442, 128)], 92)
+
+
+def _icone_pausa(d):
+    for x in (100, 296):
+        d.rounded_rectangle((x, 60, x + 116, 452), radius=36, fill=255)
+
+
+def _icone_x(d):
+    _traco(d, [(110, 110), (402, 402)], 92)
+    _traco(d, [(110, 402), (402, 110)], 92)
+
+
+def _icone_marcador(d):
+    _forma(d, [(132, 64), (380, 64), (380, 448), (256, 344), (132, 448)], 28)
+
+
+def _icone_estrela(d):
+    pontos = []
+    for i in range(10):
+        angulo = -math.pi / 2 + i * math.pi / 5
+        raio = 220 if i % 2 == 0 else 112
+        pontos.append((256 + raio * math.cos(angulo), 256 + raio * math.sin(angulo)))
+    _forma(d, pontos, 20)
+
+
+def _icone_lixeira(d):
+    d.rounded_rectangle((186, 30, 326, 120), radius=30, fill=255)          # alça
+    d.rounded_rectangle((222, 66, 290, 120), radius=8, fill=0)
+    d.rounded_rectangle((66, 84, 446, 146), radius=31, fill=255)           # tampa
+    _forma(d, [(126, 200), (386, 200), (366, 452), (146, 452)], 26)        # corpo
+    for x in (212, 300):
+        _traco(d, [(x, 250), (x, 402)], 34, fill=0)
+
+
+def _icone_ponto(d):
+    d.ellipse((60, 60, 452, 452), fill=255)
+    d.ellipse((136, 136, 376, 376), fill=0)
+
+
+_ICONES = {
+    "watching":  _icone_play,
+    "reading":   _icone_livro,
+    "completed": _icone_check,
+    "on_hold":   _icone_pausa,
+    "dropped":   _icone_x,
+    "plan":      _icone_marcador,
+    "note":      _icone_estrela,
+    "removed":   _icone_lixeira,
+}
+
+
+@functools.lru_cache(maxsize=64)
+def _mascara_icone(tipo: str, altura: int) -> Image.Image:
+    """Máscara do ícone, sem margem em volta e com exatamente `altura` px."""
+    base = Image.new("L", (_ICONE_BASE, _ICONE_BASE), 0)
+    _ICONES.get(tipo, _icone_ponto)(ImageDraw.Draw(base))
+    base = base.crop(base.getbbox())
+    return base.resize((round(base.width * altura / base.height), altura), Image.LANCZOS)
+
+
+def _desenhar_icone_status(
+    canvas: Image.Image,
+    tipo: str,
+    x: int,
+    y_texto: int,
+    fonte: ImageFont.FreeTypeFont,
+    cor: Cor,
+) -> int:
+    """
+    Desenha o ícone de status ao lado de um texto que será escrito em `y_texto` com `fonte`.
+    O tamanho e o centro vertical saem da própria fonte (altura das maiúsculas), então o ícone
+    acompanha o texto se o tamanho dele mudar. Retorna a largura reservada, igual para todos.
+    """
+    topo, maiuscula = _altura_maiusculas(fonte)
+    altura = round(maiuscula * _ICONE_ESCALA)
+    coluna = round(altura * _ICONE_COLUNA)
+    mascara = _mascara_icone(tipo, altura)
+    centro_y = y_texto + topo + maiuscula / 2
+    canvas.paste(cor, (round(x + (coluna - mascara.width) / 2), round(centro_y - altura / 2)), mascara)
+    return coluna
 
 
 def _truncar_texto(draw: ImageDraw.ImageDraw, texto: str, fonte: ImageFont.FreeTypeFont, largura_max: int) -> str:
@@ -192,6 +247,12 @@ def _quebrar_texto(draw: ImageDraw.ImageDraw, texto: str, fonte: ImageFont.FreeT
     return linhas
 
 
+def _altura_maiusculas(fonte: ImageFont.FreeTypeFont) -> tuple[int, int]:
+    """(distância do y do texto até o topo das maiúsculas, altura delas)."""
+    _, topo, _, base = fonte.getbbox("H")
+    return topo, base - topo
+
+
 def _placeholder_cover() -> Image.Image:
     global _PLACEHOLDER_COVER
     if _PLACEHOLDER_COVER is None:
@@ -211,7 +272,8 @@ def _abrir_imagem(img_bytes: bytes | None, fallback: Image.Image) -> Image.Image
         return fallback
     try:
         return Image.open(BytesIO(img_bytes)).convert("RGB")
-    except Exception:
+    except Exception as e:
+        erros.registrar(e, "ao abrir uma imagem (usando placeholder)")
         return fallback
 
 
@@ -242,7 +304,7 @@ def carregar_asset(caminho: str) -> bytes | None:
                 with open(caminho, "rb") as arquivo:
                     conteudo = arquivo.read()
             except Exception as e:
-                print(f"[MAL Visual] ⚠️  Não foi possível carregar '{caminho}': {e}")
+                erros.registrar(e, f"Não foi possível carregar '{caminho}'")
         else:
             print(f"[MAL Visual] ⚠️  Asset '{caminho}' não encontrado.")
         _ASSETS_CACHE[caminho] = conteudo
@@ -300,6 +362,8 @@ def gerar_imagem_lote(
         selo (bytes | None): imagem de um emoji/selo, desenhada na borda direita
         da linha, centralizada na vertical com a linha de `meta`.
 
+    Título longo demais termina em reticências; status, título e meta ficam centralizados na linha.
+
     Desenhado em escala _SS e reduzido no final para eliminar serrilhado.
     """
     s = _SS
@@ -337,6 +401,12 @@ def gerar_imagem_lote(
         radius=raio, fill=255, corners=(True, False, False, True),
     )
 
+    status_dy, status_h = _altura_maiusculas(f_status)
+    titulo_dy, titulo_h = _altura_maiusculas(f_title)
+    meta_dy, meta_h = _altura_maiusculas(f_meta)
+    esp_bloco    = 21 * s        # entre status, título e meta
+    selo_tam     = 52 * s
+
     # ── Linhas de atividade ──
     y = pad + header_h
     for item in itens:
@@ -347,47 +417,46 @@ def gerar_imagem_lote(
         canvas.paste(cov, (pad, y), mascara_capa)
 
         linha_texto_x = pad + cov_largura + 16 * s
-        largura_max = card_w - pad - 12 * s - linha_texto_x
+        largura_max = card_w - pad - 14 * s - linha_texto_x
 
-        status_y = y + 16 * s
-        status_raio = 12 * s
-        status_cx = linha_texto_x + status_raio
-        status_cy = status_y + 13 * s
-        _desenhar_icone_status(draw, item["icone"], status_cx, status_cy, status_raio, _TEXT_MUTED)
+        # O selo ocupa o canto direito: título e meta não podem passar por baixo dele
+        selo_bytes = item.get("selo")
+        largura_texto = largura_max - (selo_tam + 12 * s) if selo_bytes else largura_max
 
-        label_x = linha_texto_x + status_raio * 2 + 10 * s
-        draw.text((label_x, status_y), item["label"], font=f_status, fill=_TEXT_MUTED)
+        # Status, título e meta formam um bloco só, com espaços iguais, centralizado na linha.
+        # As medidas usam a altura das maiúsculas (a "tinta"), não a caixa da fonte.
+        bloco_h = status_h + esp_bloco + titulo_h
+        if item.get("meta"):
+            bloco_h += esp_bloco + meta_h
+        topo = y + (linha_h - bloco_h) // 2
+
+        status_y = topo - status_dy
+        icone_w = _desenhar_icone_status(canvas, item["icone"], linha_texto_x, status_y, f_status, _TEXT_MUTED)
+        draw.text((linha_texto_x + icone_w + 9 * s, status_y), item["label"], font=f_status, fill=_TEXT_MUTED)
 
         if item.get("timestamp"):
             ts_w = draw.textlength(item["timestamp"], font=f_meta)
-            draw.text((card_w - pad - 10 * s - ts_w, status_y + 2 * s), item["timestamp"], font=f_meta, fill=_TEXT_MUTED)
+            ts_y = topo + (status_h - meta_h) / 2 - meta_dy
+            draw.text((card_w - pad - 14 * s - ts_w, ts_y), item["timestamp"], font=f_meta, fill=_TEXT_MUTED)
 
-        titulo_disp = _truncar_texto(draw, item["titulo"], f_title, largura_max)
-        draw.text((linha_texto_x, y + 58 * s), titulo_disp, font=f_title, fill=cor_destaque)
-
-        selo_bytes = item.get("selo")
-        selo_tam = 52 * s
-
-        meta_y = y + 104 * s
-        bb_meta = draw.textbbox((0, 0), "A0", font=f_meta)
-        meta_cy = meta_y + (bb_meta[1] + bb_meta[3]) / 2
+        topo += status_h + esp_bloco
+        titulo_disp = _truncar_texto(draw, item["titulo"], f_title, largura_texto)
+        draw.text((linha_texto_x, topo - titulo_dy), titulo_disp, font=f_title, fill=cor_destaque)
+        topo += titulo_h + esp_bloco
 
         if item.get("meta"):
-            # com selo, o texto não pode invadir a borda direita
-            largura_meta = largura_max - (selo_tam + 12 * s) if selo_bytes else largura_max
-            meta_disp = _truncar_texto(draw, item["meta"], f_meta, largura_meta)
-            draw.text((linha_texto_x, meta_y), meta_disp, font=f_meta, fill=_TEXT_MAIN)
+            meta_disp = _truncar_texto(draw, item["meta"], f_meta, largura_texto)
+            draw.text((linha_texto_x, topo - meta_dy), meta_disp, font=f_meta, fill=_TEXT_MAIN)
 
         if selo_bytes:
             try:
                 selo = Image.open(BytesIO(selo_bytes)).convert("RGBA").resize((selo_tam, selo_tam), Image.LANCZOS)
-                if item.get("meta"):
-                    selo_y = int(round(meta_cy - selo_tam / 2))
-                else:
-                    selo_y = y + linha_h - 12 * s - selo_tam
+                # centralizado com a linha de meta, sem encostar na borda de baixo
+                limite = y + linha_h - 12 * s - selo_tam
+                selo_y = min(round(topo + meta_h / 2 - selo_tam / 2), limite) if item.get("meta") else limite
                 canvas.paste(selo, (card_w - pad - 14 * s - selo_tam, selo_y), selo)
             except Exception as e:
-                print(f"[MAL Visual] ⚠️  Não consegui desenhar o selo: {e}")
+                erros.registrar(e, "Não consegui desenhar o selo")
 
         y += row_h
 

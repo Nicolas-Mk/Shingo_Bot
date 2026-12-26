@@ -28,6 +28,7 @@ import discord
 from cogs.config_cog import get_config
 from cogs.mal_visual import gerar_imagem_quest
 from cogs.utils.anime_utils import DB_PATH
+from utils.erros import erros
 
 FUSO_BRASILIA = timezone(timedelta(hours=-3))
 
@@ -124,7 +125,8 @@ def _avatar_do_banco(username: str) -> bytes | None:
         row = conn.execute(
             "SELECT icon FROM mal_avatares WHERE username = ? COLLATE NOCASE", (username,)
         ).fetchone()
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        erros.registrar(e, "ao ler o avatar do banco")
         return None
     finally:
         conn.close()
@@ -138,7 +140,8 @@ def _capa_do_banco(mal_id: int, tipo: str = TIPO_PADRAO) -> bytes | None:
         row = conn.execute(
             "SELECT imagem FROM mal_capas WHERE item_id = ? AND tipo = ?", (str(mal_id), tipo)
         ).fetchone()
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        erros.registrar(e, "ao ler a capa do banco")
         return None
     finally:
         conn.close()
@@ -163,7 +166,7 @@ class CardsConclusao:
             else:
                 print(f"[Conclusao] Emoji '{nome}' (nem o '{EMOJI_FALLBACK}') não existe no portal")
         except Exception as e:
-            print(f"[Conclusao] Erro ao buscar o emoji '{nome}': {e}")
+            erros.registrar(e, f"Erro ao buscar o emoji '{nome}'")
         return _CACHE_EMOJIS.get(nome)
 
     async def selo(self, origem: str | None) -> bytes | None:
@@ -201,5 +204,5 @@ class CardsConclusao:
                 await canal.send(file=discord.File(BytesIO(png), filename="concluido.png"))
                 return
             except Exception as e:
-                print(f"[Conclusao] Erro ao enviar o card de conclusão: {e}")
+                erros.registrar(e, "Erro ao enviar o card de conclusão")
         await avisar_canal(q["guild_id"], texto_aviso(q))

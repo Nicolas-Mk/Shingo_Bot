@@ -68,6 +68,8 @@ from cogs.utils.duo_utils import (
 )
 # GENEROS e DECADAS agora vivem em modificadores.py (compartilhados com o mangá)
 from cogs.utils.modificadores import DECADAS, GENEROS, obter_modificadores
+from utils.banco import gravar_com_retentativa
+from utils.erros import erros
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 COOLDOWN_HORAS = 12           # intervalo entre pedidos de quest (conta desde o pedido)
@@ -215,6 +217,7 @@ def _comprar_cooldown(discord_id: int, guild_id: int) -> str:
     """
     conn = sqlite3.connect(DB_PATH)
     try:
+        conn.execute("BEGIN IMMEDIATE")  # dois cliques juntos não podem cobrar duas vezes
         row = conn.execute(
             "SELECT id, criada_em, cooldown_pago FROM anime_quests "
             "WHERE discord_id = ? AND guild_id = ? AND origem = 'pessoal' "
@@ -301,6 +304,53 @@ def _trocar_quest(quest_id: int, discord_id: int, guild_id: int, anime: dict,
             return False
         conn.commit()
         return True
+    finally:
+        conn.close()
+
+
+def _desfazer_quest(quest_id: int, discord_id: int, guild_id: int, custo: int):
+    """A oferta não chegou ao usuário: apaga (libera o cooldown) e devolve os filtros pagos."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.execute(
+            "DELETE FROM anime_quests WHERE id = ? AND status = 'oferecida'", (quest_id,)
+        )
+        if cur.rowcount == 1 and custo:
+            conn.execute(
+                "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
+                (custo, discord_id, guild_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _dados_oferta(quest_id: int) -> tuple | None:
+    """Colunas que o reroll troca, para poder voltar atrás."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute(
+            "SELECT mal_id, titulo, formato, minutos, recompensa, prazo_dias "
+            "FROM anime_quests WHERE id = ?", (quest_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def _desfazer_troca(quest_id: int, discord_id: int, guild_id: int, antes: tuple, custo: int):
+    """O reroll não apareceu para o usuário: volta a oferta anterior e devolve o custo."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            "UPDATE anime_quests SET mal_id = ?, titulo = ?, formato = ?, minutos = ?, "
+            "recompensa = ?, prazo_dias = ? WHERE id = ? AND status = 'oferecida'",
+            (*antes, quest_id),
+        )
+        conn.execute(
+            "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
+            (custo, discord_id, guild_id),
+        )
+        conn.commit()
     finally:
         conn.close()
 
@@ -439,68 +489,78 @@ def _verificar_quests() -> tuple[list[dict], list[dict], list[dict]]:
 
         for (qid, discord_id, guild_id, username, mal_id, titulo, recompensa,
              aceita_em, expira_em, origem) in quests:
-            row = conn.execute(
-                f"SELECT snapshot, updated_at FROM {TABLE} "
-                "WHERE username = ? COLLATE NOCASE AND tipo = 'anime' AND item_id = ?",
-                (username, int(mal_id)),
-            ).fetchone()
+            # try por item: as já pagas têm commit próprio e precisam chegar ao aviso (DM e card)
+            try:
+                row = conn.execute(
+                    f"SELECT snapshot, updated_at FROM {TABLE} "
+                    "WHERE username = ? COLLATE NOCASE AND tipo = 'anime' AND item_id = ?",
+                    (username, int(mal_id)),
+                ).fetchone()
 
-            completo, dropado, atualizado = False, False, None
-            if row:
-                snapshot, atualizado = row
-                status_lista = _status_do_snapshot(snapshot)
-                completo = status_lista == "completed"
-                dropado = status_lista == "dropped"
-                # ignora "completed"/"dropped" anteriores à entrada (aceite) do usuário
-                if atualizado and aceita_em and atualizado < aceita_em:
-                    completo = dropado = False
-            no_prazo = not (expira_em and atualizado and atualizado > expira_em)
+                completo, dropado, atualizado = False, False, None
+                if row:
+                    snapshot, atualizado = row
+                    status_lista = _status_do_snapshot(snapshot)
+                    completo = status_lista == "completed"
+                    dropado = status_lista == "dropped"
+                    # ignora "completed"/"dropped" anteriores à entrada (aceite) do usuário
+                    if atualizado and aceita_em and atualizado < aceita_em:
+                        completo = dropado = False
+                no_prazo = not (expira_em and atualizado and atualizado > expira_em)
 
-            if completo and no_prazo:
-                cur = conn.execute(
-                    "UPDATE anime_quests SET status = 'completa', concluida_em = ? "
-                    "WHERE id = ? AND status = 'aceita'", (agora, qid)
-                )
-                if cur.rowcount != 1:
-                    conn.rollback()
-                    continue
-                cur = conn.execute(
-                    "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
-                    (recompensa, discord_id, guild_id),
-                )
-                if cur.rowcount != 1:
-                    # usuário não existe nesse servidor: desfaz tudo e tenta na próxima rodada
-                    conn.rollback()
-                    print(f"[AnimeQuest] Quest {qid}: usuário {discord_id} não encontrado "
-                          f"na guild {guild_id}, flingers não creditados")
-                    continue
-                conn.commit()
-                pagas.append({"discord_id": discord_id, "guild_id": guild_id,
-                              "titulo": titulo, "recompensa": recompensa, "origem": origem,
-                              "mal_username": username, "mal_id": mal_id})
+                if completo and no_prazo:
+                    cur = conn.execute(
+                        "UPDATE anime_quests SET status = 'completa', concluida_em = ? "
+                        "WHERE id = ? AND status = 'aceita'", (agora, qid)
+                    )
+                    if cur.rowcount != 1:
+                        conn.rollback()
+                        continue
+                    cur = conn.execute(
+                        "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
+                        (recompensa, discord_id, guild_id),
+                    )
+                    if cur.rowcount != 1:
+                        # usuário não existe nesse servidor: desfaz tudo e tenta na próxima rodada
+                        conn.rollback()
+                        print(f"[AnimeQuest] Quest {qid}: usuário {discord_id} não encontrado "
+                              f"na guild {guild_id}, flingers não creditados")
+                        continue
+                    conn.commit()
+                    pagas.append({"discord_id": discord_id, "guild_id": guild_id,
+                                  "titulo": titulo, "recompensa": recompensa, "origem": origem,
+                                  "mal_username": username, "mal_id": mal_id})
 
-            elif dropado and no_prazo:
-                # o item foi dropado depois de entrar: abandona sozinho, sem o usuário pedir
-                cur = conn.execute(
-                    "UPDATE anime_quests SET status = 'abandonada' "
-                    "WHERE id = ? AND status = 'aceita'",
-                    (qid,),
-                )
-                conn.commit()
-                if cur.rowcount == 1:
-                    abandonadas.append({"discord_id": discord_id, "guild_id": guild_id,
-                                        "titulo": titulo, "origem": origem,
-                                        "mal_username": username, "mal_id": mal_id,
-                                        "tipo": "anime", "evento": "abandonada"})
+                elif dropado and no_prazo:
+                    # o item foi dropado depois de entrar: abandona sozinho, sem o usuário pedir
+                    cur = conn.execute(
+                        "UPDATE anime_quests SET status = 'abandonada' "
+                        "WHERE id = ? AND status = 'aceita'",
+                        (qid,),
+                    )
+                    conn.commit()
+                    if cur.rowcount == 1:
+                        abandonadas.append({"discord_id": discord_id, "guild_id": guild_id,
+                                            "titulo": titulo, "origem": origem,
+                                            "mal_username": username, "mal_id": mal_id,
+                                            "tipo": "anime", "evento": "abandonada"})
 
-            elif expira_em and agora > expira_em:
-                cur = conn.execute(
-                    "UPDATE anime_quests SET status = 'vencida' WHERE id = ? AND status = 'aceita'",
-                    (qid,),
-                )
-                conn.commit()
-                if cur.rowcount == 1:
-                    vencidas.append({"discord_id": discord_id, "titulo": titulo})
+                elif expira_em and agora > expira_em:
+                    cur = conn.execute(
+                        "UPDATE anime_quests SET status = 'vencida' WHERE id = ? AND status = 'aceita'",
+                        (qid,),
+                    )
+                    conn.commit()
+                    if cur.rowcount == 1:
+                        vencidas.append({"discord_id": discord_id, "titulo": titulo})
+            except sqlite3.Error as e:
+                # banco com problema: para aqui e deixa o resto para a próxima rodada
+                conn.rollback()
+                erros.registrar(e, f"Erro ao conferir quest {qid}; o resto fica para a próxima")
+                break
+            except Exception as e:
+                conn.rollback()
+                erros.registrar(e, f"Erro ao conferir quest {qid} (pulada nesta rodada)")
     finally:
         conn.close()
     return pagas, vencidas, abandonadas
@@ -641,6 +701,26 @@ class QuestView(discord.ui.LayoutView):
         ok = await asyncio.to_thread(_fechar_quest, self.quest_id, "recusada")
         await self._encerrar(interaction, ok, COR_RECUSADA, "Quest recusada.")
 
+    async def _reroll_desfeito(self, interaction: discord.Interaction, antes: tuple, custo: int):
+        """Volta a oferta anterior no banco e na mensagem e avisa o usuário."""
+        voltou = await gravar_com_retentativa(
+            f"Devolução do reroll ({custo} flingers para {self.discord_id})",
+            _desfazer_troca, self.quest_id, self.discord_id, self.guild_id, antes, custo
+        )
+        try:
+            if self.message:
+                await self.message.edit(
+                    view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
+                )
+            await interaction.followup.send(
+                "⚠️ Não consegui mostrar o novo anime, então a oferta anterior continua valendo. "
+                + ("Nada foi cobrado." if voltou
+                   else f"Também não consegui devolver os **{custo}** flingers. Avise um admin."),
+                ephemeral=True
+            )
+        except discord.HTTPException as e:
+            erros.registrar(e, "Erro ao avisar do reroll desfeito")
+
     async def _cb_reroll(self, interaction: discord.Interaction):
         if await self._bloqueado(interaction):
             return
@@ -670,7 +750,7 @@ class QuestView(discord.ui.LayoutView):
                     mods=self.ctx.get("mods"),
                 )
             except Exception as e:
-                print(f"[AnimeQuest] Erro AniList (reroll): {e}")
+                erros.registrar(e, "Erro AniList (reroll)")
                 await interaction.followup.send(
                     "⚠️ Não consegui falar com o AniList agora. Nada foi cobrado.",
                     ephemeral=True
@@ -687,6 +767,14 @@ class QuestView(discord.ui.LayoutView):
             recusas = await asyncio.to_thread(_recusas_seguidas, self.guild_id)
             minutos, recompensa, prazo, mult_nota = _calcular_oferta(anime, recusas)
 
+            # card novo pronto ANTES de cobrar: depois da cobrança só falta editar a mensagem
+            dados_novos = _dados_card(
+                anime, minutos, recompensa, prazo, mult_nota, recusas,
+                self.ctx["filtros"], self.ctx["custo_filtros"], mods=self.ctx.get("mods")
+            )
+            dados_novos["capa_png"] = await self.cog.util.capa_quadrada(dados_novos["capa"])
+            antes = await asyncio.to_thread(_dados_oferta, self.quest_id)
+
             ok = await asyncio.to_thread(
                 _trocar_quest, self.quest_id, self.discord_id, self.guild_id,
                 anime, minutos, recompensa, prazo, custo
@@ -699,18 +787,21 @@ class QuestView(discord.ui.LayoutView):
                 )
                 return
 
+            dados_antigos = self.dados
             self.rerolls += 1
             self.ctx["oferecidos"].append(anime["idMal"])
-            self.dados = _dados_card(
-                anime, minutos, recompensa, prazo, mult_nota, recusas,
-                self.ctx["filtros"], self.ctx["custo_filtros"], mods=self.ctx.get("mods")
-            )
-            # capa nova: baixa e prepara o quadrado transparente do novo anime
-            self.dados["capa_png"] = await self.cog.util.capa_quadrada(self.dados["capa"])
-            self._montar()
-            await interaction.edit_original_response(
-                view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
-            )
+            self.dados = dados_novos
+            try:
+                self._montar()
+                await interaction.edit_original_response(
+                    view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
+                )
+            except Exception as e:
+                erros.registrar(e, "Erro ao mostrar o reroll, desfazendo a cobrança")
+                self.rerolls -= 1
+                self.dados = dados_antigos
+                self._montar()
+                await self._reroll_desfeito(interaction, antes, custo)
         finally:
             self.ocupado = False
 
@@ -742,8 +833,10 @@ class QuestView(discord.ui.LayoutView):
                 await self.message.edit(
                     view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
                 )
-            except discord.HTTPException:
-                pass
+            except discord.NotFound:
+                pass  # mensagem já apagada
+            except discord.HTTPException as e:
+                erros.registrar(e, "ao atualizar o card da quest")
 
     async def on_timeout(self):
         fechou = await asyncio.to_thread(_fechar_quest, self.quest_id, "expirada")
@@ -753,8 +846,10 @@ class QuestView(discord.ui.LayoutView):
                 await self.message.edit(
                     view=self, **_anexos(BANNER_QUEST, self.dados, edicao=True)
                 )
-            except discord.HTTPException:
-                pass
+            except discord.NotFound:
+                pass  # mensagem já apagada
+            except discord.HTTPException as e:
+                erros.registrar(e, "ao expirar o card da quest")
 
 
 class ComprarCooldownView(discord.ui.View):
@@ -775,10 +870,12 @@ class ComprarCooldownView(discord.ui.View):
 
     @discord.ui.button(label="Pular espera", style=discord.ButtonStyle.primary, emoji="⏩")
     async def comprar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # confirma antes de cobrar: se a interação expirou, nada é debitado
+        await interaction.response.defer()
         resultado = await asyncio.to_thread(_comprar_cooldown, self.discord_id, self.guild_id)
         if resultado == "sem_saldo":
             saldo = await asyncio.to_thread(_saldo, self.discord_id, self.guild_id)
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"💸 Pular a espera custa **{CUSTO_COMPRAR_COOLDOWN}** flingers e você tem **{saldo}**.",
                 ephemeral=True
             )
@@ -790,7 +887,7 @@ class ComprarCooldownView(discord.ui.View):
                      "Já pode usar `/quest_anime` de novo.")
         else:  # sem_cooldown: a espera acabou enquanto a mensagem estava aberta
             texto = "Você já pode pedir uma nova quest com `/quest_anime`. Nada foi cobrado."
-        await interaction.response.edit_message(content=texto, view=None)
+        await interaction.edit_original_response(content=texto, view=None)
 
     async def on_timeout(self):
         if self.interaction:
@@ -829,6 +926,7 @@ class QuestCog(commands.Cog):
     # Rede de segurança: se o MAL Tracker estiver descarregado ou o loop dele travar, as quests
     # ainda são conferidas de tempos em tempos (INTERVALO_FALLBACK_MIN).
     @tasks.loop(minutes=INTERVALO_FALLBACK_MIN)
+    @erros.loop_resistente
     async def verificar_quests(self):
         await self._rodar_verificacao()
 
@@ -860,7 +958,7 @@ class QuestCog(commands.Cog):
         try:
             pagas, vencidas, abandonadas = await asyncio.to_thread(_verificar_quests)
         except Exception as e:
-            print(f"[AnimeQuest] Erro na verificação: {e}")
+            erros.registrar(e, "Erro na verificação")
             return []
         for q in pagas:
             print(f"[AnimeQuest] {q['discord_id']} completou '{q['titulo']}' (+{q['recompensa']})")
@@ -1097,7 +1195,7 @@ class QuestCog(commands.Cog):
                 mods=mods,
             )
         except Exception as e:
-            print(f"[AnimeQuest] Erro AniList: {e}")
+            erros.registrar(e, "Erro AniList")
             await interaction.followup.send(
                 "⚠️ Não consegui falar com o AniList agora. Tente de novo em instantes."
             )
@@ -1133,41 +1231,42 @@ class QuestCog(commands.Cog):
             )
             return
 
-        dados = _dados_card(anime, minutos, recompensa, prazo, mult_nota, recusas,
-                            filtros, custo, mods=mods)
-        # capa pronta para o Thumbnail (quadrado transparente com a capa na proporção original)
-        dados["capa_png"] = await self.util.capa_quadrada(dados["capa"])
-        ctx = {
-            "usuario": usuario,
-            "formato": formato.value,
-            "min_eps": min_eps,
-            "max_eps": max_eps,
-            "genero": genero.value if genero else None,
-            "decada": decada.value if decada else None,
-            "ids": ids,
-            "ultima": ultima,
-            "filtros": filtros,
-            "custo_filtros": custo,
-            "mods": mods,
-            # já em quest ativa + o anime desta oferta: o reroll não repete nenhum deles
-            "oferecidos": ativos + [anime["idMal"]],
-        }
-        view = QuestView(self, quest_id, discord_id, guild_id, dados, ctx)
-        view.message = await interaction.followup.send(
-            view=view, wait=True, **_anexos(BANNER_QUEST, dados)
-        )
-
-    @quest_anime.error
-    async def quest_anime_error(
-        self, interaction: discord.Interaction, error: app_commands.AppCommandError
-    ):
-        if isinstance(error, app_commands.CommandOnCooldown):
-            await interaction.response.send_message(
-                f"⏳ Aguarde {error.retry_after:.0f}s para usar de novo.",
-                ephemeral=True
+        try:
+            dados = _dados_card(anime, minutos, recompensa, prazo, mult_nota, recusas,
+                                filtros, custo, mods=mods)
+            # capa pronta para o Thumbnail (quadrado transparente com a capa na proporção original)
+            dados["capa_png"] = await self.util.capa_quadrada(dados["capa"])
+            ctx = {
+                "usuario": usuario,
+                "formato": formato.value,
+                "min_eps": min_eps,
+                "max_eps": max_eps,
+                "genero": genero.value if genero else None,
+                "decada": decada.value if decada else None,
+                "ids": ids,
+                "ultima": ultima,
+                "filtros": filtros,
+                "custo_filtros": custo,
+                "mods": mods,
+                # já em quest ativa + o anime desta oferta: o reroll não repete nenhum deles
+                "oferecidos": ativos + [anime["idMal"]],
+            }
+            view = QuestView(self, quest_id, discord_id, guild_id, dados, ctx)
+            view.message = await interaction.followup.send(
+                view=view, wait=True, **_anexos(BANNER_QUEST, dados)
             )
-        else:
-            raise error
+        except Exception as e:
+            # o card não chegou: apaga a oferta para não gastar os filtros nem as 12h à toa
+            erros.registrar(e, "Erro ao mostrar a quest, desfazendo a oferta")
+            desfez = await gravar_com_retentativa(
+                f"Devolução dos filtros da quest ({custo} flingers para {discord_id})",
+                _desfazer_quest, quest_id, discord_id, guild_id, custo
+            )
+            await interaction.followup.send(
+                "⚠️ Não consegui mostrar a quest. "
+                + ("Nada foi cobrado e você já pode pedir de novo." if desfez
+                   else "Também não consegui desfazer o pedido. Avise um admin.")
+            )
 
     # ---- /anime_abandonar ----
     @app_commands.command(

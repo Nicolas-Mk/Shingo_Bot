@@ -8,6 +8,9 @@ import statistics
 import discord
 from discord.ext import commands
 from discord import app_commands
+from database.mal_repo import carregar_usuarios
+from utils.erros import erros
+from utils.mal_api import mal_get
 
 
 MAL_CLIENT_ID: str = os.getenv("MAL_CLIENT_ID", "")
@@ -62,14 +65,6 @@ SOURCE_LABELS = {
 #  Helpers de banco
 # ──────────────────────────────────────────────────────────────────
 
-def _carregar_usuarios(guild_id: int) -> list[str]:
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT username FROM mal_usuarios WHERE guild_id = ?", (guild_id,))
-        rows = c.fetchall()
-    return [r[0] for r in rows]
-
-
 def _buscar_entradas_locais(item_id: str, tipo: str, usuarios: list[str]) -> dict[str, dict]:
     """
     Retorna { username: snapshot_dict } para todos os usuários que têm
@@ -88,8 +83,8 @@ def _buscar_entradas_locais(item_id: str, tipo: str, usuarios: list[str]) -> dic
     for username, snap_json in rows:
         try:
             result[username] = json.loads(snap_json)
-        except Exception:
-            pass
+        except Exception as e:
+            erros.registrar(e, "ao ler o snapshot de um usuário")
     return result
 
 
@@ -321,11 +316,11 @@ async def _buscar_anime(session: aiohttp.ClientSession, query: str) -> list[dict
         "fields": "id,title,main_picture,num_episodes,media_type,mean,studios{name},start_season{year},source",
     }
     try:
-        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+        async with mal_get(session, url, params=params, timeout=aiohttp.ClientTimeout(total=15), comando=True) as resp:
             if resp.status == 200:
                 return (await resp.json()).get("data", [])
     except Exception as e:
-        print(f"[MAL Lookup] Erro ao buscar anime '{query}' no MAL: {e}")
+        erros.registrar(e, f"Erro ao buscar anime '{query}' no MAL")
     return []
 
 
@@ -337,43 +332,43 @@ async def _buscar_manga(session: aiohttp.ClientSession, query: str) -> list[dict
         "fields": "id,title,main_picture,num_chapters,media_type,mean,authors{first_name,last_name},start_date,serialization{name}",
     }
     try:
-        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+        async with mal_get(session, url, params=params, timeout=aiohttp.ClientTimeout(total=15), comando=True) as resp:
             if resp.status == 200:
                 return (await resp.json()).get("data", [])
     except Exception as e:
-        print(f"[MAL Lookup] Erro ao buscar manga '{query}' no MAL: {e}")
+        erros.registrar(e, f"Erro ao buscar manga '{query}' no MAL")
     return []
 
 
 async def _buscar_detalhes_anime(session: aiohttp.ClientSession, anime_id: int) -> dict:
     try:
-        async with session.get(
-            f"{MAL_API_BASE}/anime/{anime_id}",
+        async with mal_get(
+            session, f"{MAL_API_BASE}/anime/{anime_id}",
             params={
                 "fields": "id,title,main_picture,num_episodes,media_type,mean,studios{name},start_season{year},source",
             },
-            timeout=aiohttp.ClientTimeout(total=15),
+            timeout=aiohttp.ClientTimeout(total=15), comando=True,
         ) as resp:
             if resp.status == 200:
                 return await resp.json()
     except Exception as e:
-        print(f"[MAL Lookup] Erro ao buscar detalhes do anime {anime_id} no MAL: {e}")
+        erros.registrar(e, f"Erro ao buscar detalhes do anime {anime_id} no MAL")
     return {}
 
 
 async def _buscar_detalhes_manga(session: aiohttp.ClientSession, manga_id: int) -> dict:
     try:
-        async with session.get(
-            f"{MAL_API_BASE}/manga/{manga_id}",
+        async with mal_get(
+            session, f"{MAL_API_BASE}/manga/{manga_id}",
             params={
                 "fields": "id,title,main_picture,num_chapters,media_type,mean,authors{first_name,last_name},start_date,serialization{name}",
             },
-            timeout=aiohttp.ClientTimeout(total=15),
+            timeout=aiohttp.ClientTimeout(total=15), comando=True,
         ) as resp:
             if resp.status == 200:
                 return await resp.json()
     except Exception as e:
-        print(f"[MAL Lookup] Erro ao buscar detalhes do manga {manga_id} no MAL: {e}")
+        erros.registrar(e, f"Erro ao buscar detalhes do manga {manga_id} no MAL")
     return {}
 
 
@@ -441,7 +436,7 @@ async def _anilist_query(session: aiohttp.ClientSession, query: str, variables: 
                 payload = await resp.json()
                 return payload.get("data") or {}
     except Exception as e:
-        print(f"[MAL Lookup] Erro ao consultar AniList: {e}")
+        erros.registrar(e, "Erro ao consultar AniList")
     return {}
 
 
@@ -567,7 +562,8 @@ class MalLookupCog(commands.Cog):
                 )
                 for item in resultados
             ][:25]
-        except Exception:
+        except Exception as e:
+            erros.registrar(e, "autocomplete de anime")
             return []
 
     async def _autocomplete_manga(
@@ -589,7 +585,8 @@ class MalLookupCog(commands.Cog):
                 )
                 for item in resultados
             ][:25]
-        except Exception:
+        except Exception as e:
+            erros.registrar(e, "autocomplete de mangá")
             return []
 
     # ──────────────────────────────────────────
@@ -610,7 +607,7 @@ class MalLookupCog(commands.Cog):
             f_busca, f_busca_al = _buscar_manga, _buscar_manga_anilist
             chave, rotulo = "num_chapters", "Mangá"
 
-        if valor.isdigit():
+        if valor.isdecimal():
             item_id   = int(valor)
             dados_mal = await f_det(session, item_id)
             titulo    = dados_mal.get("title")
@@ -649,7 +646,7 @@ class MalLookupCog(commands.Cog):
 
         cfg      = _CONFIG[tipo]
         guild_id = interaction.guild_id
-        usuarios = _carregar_usuarios(guild_id)
+        usuarios = carregar_usuarios(guild_id)
 
         if not usuarios:
             await interaction.followup.send(

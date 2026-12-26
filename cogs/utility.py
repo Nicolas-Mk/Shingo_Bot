@@ -17,6 +17,8 @@ from utils.giphy_handler import get_giphy_gif
 from utils.weather_handler import get_weather
 from cogs.config_cog import get_config, modulo_ativo
 from database.db_manager import UserManager
+from utils.banco import gravar_com_retentativa
+from utils.erros import erros
 
 RECEBA_EMOJI_ID   = 1385739583861428345
 MENSAGEM_AUTOR_ID = 273325876530380800
@@ -84,7 +86,8 @@ class UtilityCog(commands.Cog):
 
         try:
             member_count = len([m for m in channel.members if not m.bot])
-        except Exception:
+        except Exception as e:
+            erros.registrar(e, "ao contar membros da call")
             member_count = len(channel.members)
 
         if member_count >= PEOPLE_THRESHOLD and self._can_send_for_channel(channel.id):
@@ -105,14 +108,15 @@ class UtilityCog(commands.Cog):
                             file=discord.File(ASSET_IMAGE_PATH)
                         )
                     self._mark_sent(channel.id)
-                except discord.Forbidden:
-                    print(f"[WARN] Sem permissão para enviar mensagem em #{text_ch} (guild {channel.guild.name})")
+                except discord.Forbidden as e:
+                    erros.registrar(e, "ao avisar call cheia")
                 except Exception as e:
-                    print(f"[ERRO] Não consegui enviar no canal de texto: {e}")
+                    erros.registrar(e, "Não consegui enviar no canal de texto")
             else:
                 print(f"[WARN] Canal de call {canal_id} não encontrado na guild {channel.guild.name}")
 
     @tasks.loop(seconds=60)
+    @erros.loop_resistente
     async def scan_calls(self):
         for guild in self.bot.guilds:
             for ch in guild.voice_channels:
@@ -151,10 +155,10 @@ class UtilityCog(commands.Cog):
                     f"{novo_link}"
                 )
                 await message.channel.send(resposta)
-            except discord.Forbidden:
-                print("[WARN] Sem permissão para apagar mensagem ou enviar resposta.")
+            except discord.Forbidden as e:
+                erros.registrar(e, "ao trocar o link do X")
             except Exception as e:
-                print(f"[ERRO] Falha ao processar link do X: {e}")
+                erros.registrar(e, "Falha ao processar link do X")
             return
 
         conteudo = message.content.lower()
@@ -187,10 +191,10 @@ class UtilityCog(commands.Cog):
             else:
                 embed.set_footer(text="(imagem não encontrada)")
                 await message.channel.send(embed=embed)
-        except discord.Forbidden:
-            print("[WARN] Sem permissão para enviar mensagem/imagem de animes 24h.")
+        except discord.Forbidden as e:
+            erros.registrar(e, "ao responder animes 24h")
         except Exception as e:
-            print(f"[ERRO] Falha ao responder animes 24h: {e}")
+            erros.registrar(e, "Falha ao responder animes 24h")
 
     async def responder_cumprimento(self, user, canal, tipo_comando):
         hora  = datetime.now().hour
@@ -267,7 +271,7 @@ class UtilityCog(commands.Cog):
             user = await self.bot.fetch_user(payload.user_id)
             await mensagem.remove_reaction(payload.emoji, user)
         except Exception as e:
-            print(f"Erro ao remover reação: {e}")
+            erros.registrar(e, "Erro ao remover reação")
 
         if mensagem.id in self.receba_usos:
             return
@@ -284,7 +288,7 @@ class UtilityCog(commands.Cog):
         try:
             buffer = await self.sobrepor_emote_no_avatar(member, "assets/receba_overlay.webp")
         except Exception as e:
-            print(f"Erro ao gerar imagem: {e}")
+            erros.registrar(e, "Erro ao gerar imagem")
             return
 
         try:
@@ -292,7 +296,7 @@ class UtilityCog(commands.Cog):
             embed.set_image(url="attachment://receba.png")
             await canal.send(embed=embed, file=discord.File(buffer, filename="receba.png"))
         except Exception as e:
-            print(f"Erro ao enviar imagem: {e}")
+            erros.registrar(e, "Erro ao enviar imagem")
 
     async def sobrepor_emote_no_avatar(self, user: discord.User, emote_path: str) -> BytesIO:
         avatar_asset = user.avatar.with_format("png").replace(size=128)
@@ -363,18 +367,22 @@ class UtilityCog(commands.Cog):
 
         with sqlite3.connect("usuarios.db") as conn:
             c = conn.cursor()
-            c.execute("SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?", (autor.id, guild_id))
-            row = c.fetchone()
-
-            if not row or row[0] is None or row[0] < CUSTO_ANONIMO:
-                await interaction.followup.send(
-                    f"❌ Você não tem flingers suficientes! O custo é **{CUSTO_ANONIMO} flingers**.", ephemeral=True
-                )
-                return
-
-            novo_saldo = row[0] - CUSTO_ANONIMO
-            c.execute("UPDATE usuarios SET flingers = ? WHERE id = ? AND guild_id = ?", (novo_saldo, autor.id, guild_id))
+            c.execute(
+                "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ? AND flingers >= ?",
+                (CUSTO_ANONIMO, autor.id, guild_id, CUSTO_ANONIMO)
+            )
+            pago = c.rowcount == 1
             conn.commit()
+            row = c.execute(
+                "SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?", (autor.id, guild_id)
+            ).fetchone()
+
+        if not pago:
+            await interaction.followup.send(
+                f"❌ Você não tem flingers suficientes! O custo é **{CUSTO_ANONIMO} flingers**.", ephemeral=True
+            )
+            return
+        novo_saldo = row[0]
 
         try:
             embed_msg = discord.Embed(
@@ -394,28 +402,29 @@ class UtilityCog(commands.Cog):
             else:
                 await destinatario.send(embed=embed_msg)
 
-            await interaction.followup.send(
-                f"✅ Sua mensagem anônima foi enviada com sucesso!\n"
-                f"💰 **-{CUSTO_ANONIMO} flingers** (Saldo atual: **{novo_saldo}**)",
-                ephemeral=True
-            )
-
         except Exception as e:
+            if not isinstance(e, discord.Forbidden):   # Forbidden = DM fechada
+                erros.registrar(e, "ao enviar a mensagem anônima")
             # Devolve os flingers se falhou ao enviar
-            with sqlite3.connect("usuarios.db") as conn:
-                c = conn.cursor()
-                c.execute(
-                    "UPDATE usuarios SET flingers = flingers + ? WHERE id = ? AND guild_id = ?",
-                    (CUSTO_ANONIMO, autor.id, guild_id)
-                )
-                conn.commit()
+            devolvido = await gravar_com_retentativa(
+                f"Devolução da mensagem anônima ({CUSTO_ANONIMO} flingers para {autor.id})",
+                UserManager.adicionar_flingers, autor.id, guild_id, CUSTO_ANONIMO
+            )
 
             await interaction.followup.send(
                 "❌ Não consegui enviar a mensagem. Talvez o usuário tenha DMs fechadas.\n"
-                "💰 Seus flingers foram devolvidos.",
+                + ("💰 Seus flingers foram devolvidos." if devolvido
+                   else "⚠️ Também não consegui devolver seus flingers. Avise um admin."),
                 ephemeral=True
             )
-            print(f"Erro ao enviar anônimo: {e}")
+            return
+
+        # Fora do try: a mensagem já foi entregue, então uma falha aqui não devolve os flingers
+        await interaction.followup.send(
+            f"✅ Sua mensagem anônima foi enviada com sucesso!\n"
+            f"💰 **-{CUSTO_ANONIMO} flingers** (Saldo atual: **{novo_saldo}**)",
+            ephemeral=True
+        )
 
     @app_commands.command(name="lupagom", description="Receba uma bênção aleatória do Lupagom")
     async def lupagom(self, interaction: discord.Interaction):

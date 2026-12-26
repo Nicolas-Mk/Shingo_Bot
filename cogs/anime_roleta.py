@@ -32,6 +32,7 @@ from cogs.utils.anime_utils import (
     _status_do_snapshot,
     _usuario_registrado,
 )
+from utils.erros import ErroServicoExterno, erros
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 MAX_ROLETA_ATIVAS = 3          # indicações pendentes por pessoa (por servidor)
@@ -353,7 +354,7 @@ class RoletaCog(commands.Cog):
                 return None
             corpo = await resp.json(content_type=None)
             if resp.status != 200 or corpo.get("errors"):
-                raise RuntimeError(f"AniList {resp.status}: {corpo.get('errors')}")
+                raise ErroServicoExterno(f"AniList {resp.status}: {corpo.get('errors')}")
             return corpo["data"]
 
     async def _buscar_por_id(self, mal_id: int) -> dict | None:
@@ -380,12 +381,13 @@ class RoletaCog(commands.Cog):
         if len(current) < 2:
             return []
         try:
-            if current.isdigit():
+            if current.isdecimal():
                 m = await self._buscar_por_id(int(current))
                 itens = [m] if m and m.get("idMal") else []
             else:
                 itens = await self._buscar_por_nome(current)
-        except Exception:
+        except Exception as e:
+            erros.registrar(e, "autocomplete da roleta")
             return []
         return [
             app_commands.Choice(name=self._rotulo(m)[:100], value=str(m["idMal"]))
@@ -440,13 +442,13 @@ class RoletaCog(commands.Cog):
         # 2) resolve o anime: número = ID do MAL; texto = melhor resultado da busca
         anime = anime.strip()
         try:
-            if anime.isdigit():
+            if anime.isdecimal():
                 media = await self._buscar_por_id(int(anime))
             else:
                 resultados = await self._buscar_por_nome(anime)
                 media = resultados[0] if resultados else None
         except Exception as e:
-            print(f"[Roleta] Erro AniList: {e}")
+            erros.registrar(e, "Erro AniList")
             await interaction.followup.send(
                 "⚠️ Não consegui falar com o AniList agora. Tente de novo em instantes.",
                 ephemeral=True,
@@ -465,6 +467,15 @@ class RoletaCog(commands.Cog):
             await interaction.followup.send(
                 f"⏳ **{self._rotulo(media)}** ainda não terminou de sair, então não dá para "
                 "completá-lo. Indique um anime já finalizado.",
+                ephemeral=True,
+            )
+            return
+
+        # a recompensa é calculada por episódios × duração: sem isso não há como pagar
+        if not media.get("episodes") or not media.get("duration"):
+            await interaction.followup.send(
+                f"❌ O AniList não informa os episódios ou a duração de **{self._rotulo(media)}**, "
+                "então não dá para calcular a recompensa. Indique outro anime.",
                 ephemeral=True,
             )
             return
@@ -498,20 +509,11 @@ class RoletaCog(commands.Cog):
                 f"🎰 {interaction.user.mention} indicou **{titulo}** para {usuario.mention}!\n"
                 f"Complete no MAL até {_fmt_data(expira)} para ganhar **{recompensa}** flingers."
             )
-        except discord.HTTPException:
-            pass
+        except discord.NotFound:
+            pass  # mensagem já apagada
+        except discord.HTTPException as e:
+            erros.registrar(e, "ao avisar da indicação da roleta")
         print(f"[Roleta] {interaction.user} indicou '{titulo}' para {usuario} (guild {guild_id}).")
-
-    @adicionar_roleta.error
-    async def adicionar_roleta_error(
-        self, interaction: discord.Interaction, error: app_commands.AppCommandError
-    ):
-        if isinstance(error, app_commands.CommandOnCooldown):
-            await interaction.response.send_message(
-                f"⏳ Aguarde {error.retry_after:.0f}s para indicar de novo.", ephemeral=True
-            )
-        else:
-            raise error
 
     # ---- /mural_roleta ----
     @app_commands.command(

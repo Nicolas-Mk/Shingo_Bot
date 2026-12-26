@@ -1,9 +1,9 @@
 import os
 import discord
 from discord.ext import commands
-from discord import app_commands
 from dotenv import load_dotenv
 from migrations.runner import rodar_migrations
+from utils.erros import HandlerConsole, erros
 
 from cogs.config_cog import ConfigCog
 from cogs.economy import EconomyCog
@@ -31,6 +31,7 @@ from cogs.mal_estudios_cog import MalEstudiosCog
 from cogs.modificadores import ModificadoresCog
 from cogs.mural import MuralCog
 from cogs.anime_roleta import RoletaCog
+from cogs.manutencao import ManutencaoCog
 
 load_dotenv()
 TOKEN = os.getenv('DISCORD_TOKEN')
@@ -72,6 +73,7 @@ class CustomBot(commands.Bot):
         await self.add_cog(ModificadoresCog(self))
         await self.add_cog(MuralCog(self))
         await self.add_cog(RoletaCog(self))
+        await self.add_cog(ManutencaoCog(self))
         synced = await self.tree.sync()
         print(f"✅ {len(synced)} comandos sincronizados.")
 
@@ -79,23 +81,12 @@ class CustomBot(commands.Bot):
 bot = CustomBot(command_prefix='!', intents=intents)
 
 
-@bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.MissingPermissions):
-        await interaction.response.send_message(
-            "❌ Você não tem permissão para usar este comando.", ephemeral=True
-        )
-        print(f"[Permissão] {interaction.user} tentou usar /{interaction.command.name} sem permissão em '{interaction.guild.name}'.")
-    else:
-        # Outros erros continuam aparecendo no console normalmente
-        print(f"[Erro] Comando /{interaction.command.name} por {interaction.user}: {error}")
-        if not interaction.response.is_done():
-            await interaction.response.send_message(
-                "❌ Ocorreu um erro ao executar este comando.", ephemeral=True
-            )
+erros.instalar(bot)
+
 
 @bot.event
 async def on_ready():
     print(f'🤖 Bot conectado como {bot.user}')
 
-bot.run(TOKEN)
+# root_logger: também recebe os avisos do asyncio e dos cogs que usam logging
+bot.run(TOKEN, log_handler=HandlerConsole(), root_logger=True)

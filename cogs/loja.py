@@ -2,6 +2,7 @@ import io
 import math
 import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional
@@ -10,10 +11,14 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 
+from utils.erros import erros
+
 
 DB = "usuarios.db"
 COR = 0x2E51A2
 POR_PAGINA = 25  # limite de opções de um Select do Discord
+DESCRICAO_MAX = 1000  # cabe no campo do embed (1024)
+MSG_ICONE_INVALIDO = "❌ Ícone inválido. Use um emoji (🎯) ou um emote do Discord (`<:nome:id>`)."
 POR_PAGINA_FOLHA = 10  # categorias só com itens (mostram descrição): menos por página para caber no embed
 
 # ── Item de sistema "Slot extra de quest" (criado sozinho em todos os servidores) ──
@@ -140,16 +145,39 @@ def _estoque_txt(estoque: int, vendidos: int, ilimitado: str = "Ilimitado") -> s
     return f"{restantes} restantes" if restantes > 0 else "Esgotado"
 
 
+def _parece_emoji(icone: str) -> bool:
+    """
+    True se for um emote do Discord (<:nome:id>) ou um emoji Unicode. Não garante que o Discord
+    aceite (o emote pode ter sido apagado): para isso existe o plano B do _exibir.
+    """
+    if re.fullmatch(r"<a?:\w+:\d+>", icone):
+        return True
+    if not icone or len(icone) > 12:
+        return False
+    simbolo = False
+    for ch in icone:
+        cat = unicodedata.category(ch)
+        if cat == "So" or ch in "\ufe0f\u20e3" or (cat == "Cn" and ord(ch) >= 0x1F000):
+            simbolo = True   # Cn: emoji mais novo que a tabela Unicode deste Python
+        elif cat[0] in "LZC" and cat != "Cf":
+            return False
+    return simbolo
+
+
 def _emoji_select(icone: Optional[str]):
     """Converte o ícone salvo em algo aceito pelo Select (ou None se não der)."""
-    if not icone:
+    icone = (icone or "").strip()
+    if not _parece_emoji(icone):
         return None
-    icone = icone.strip()
-    if re.fullmatch(r"<a?:\w+:\d+>", icone):
-        return discord.PartialEmoji.from_str(icone)
-    if not icone.isascii() and len(icone) <= 8:
-        return icone
-    return None
+    return discord.PartialEmoji.from_str(icone) if icone.startswith("<") else icone
+
+
+def _cortar(texto: Optional[str], limite: int) -> str:
+    """Texto que cabe em um campo de embed (o Discord recusa vazio e acima do limite)."""
+    texto = (texto or "").strip()
+    if len(texto) > limite:
+        texto = texto[:limite - 1] + "…"
+    return texto or "—"
 
 
 def _quantidade_no_inventario(user_id: int, guild_id: int, item_id: int) -> int:
@@ -324,14 +352,38 @@ async def _ac_inventario(interaction: discord.Interaction, current: str) -> list
 #  Views (navegação pela árvore)
 # ──────────────────────────────────────────────
 
+async def _exibir(interaction: discord.Interaction, categoria_id: Optional[int] = None,
+                  pagina: int = 0, *, nova_mensagem: bool = False):
+    """
+    Mostra uma página da loja. O Discord recusa a mensagem INTEIRA se um único emoji do menu
+    for inválido (ex.: emote apagado); nesse caso mostra a mesma página com os ícones padrão.
+    """
+    async def enviar(view: "LojaView"):
+        if nova_mensagem:
+            await interaction.response.send_message(embeds=view.embeds, view=view, ephemeral=True)
+        else:
+            await interaction.response.edit_message(embeds=view.embeds, view=view)
+
+    try:
+        await enviar(LojaView(interaction.guild_id, categoria_id, pagina))
+    except discord.HTTPException as e:
+        if e.code != 50035:   # 50035 = conteúdo recusado; o resto não tem a ver com ícone
+            raise
+        erros.registrar(e, "Loja recusada pelo Discord (ícone inválido?), mostrando com ícones padrão",
+                        categoria=categoria_id, pagina=pagina)
+        await enviar(LojaView(interaction.guild_id, categoria_id, pagina, icones_padrao=True))
+
+
 class LojaView(discord.ui.View):
     """Mostra o conteúdo de uma categoria (subcategorias + itens)."""
 
-    def __init__(self, guild_id: int, categoria_id: Optional[int] = None, pagina: int = 0):
+    def __init__(self, guild_id: int, categoria_id: Optional[int] = None, pagina: int = 0,
+                 *, icones_padrao: bool = False):
         super().__init__(timeout=300)
         self.guild_id = guild_id
         self.categoria_id = categoria_id
         self.pagina = pagina
+        self.icones_padrao = icones_padrao
         self.parent_id: Optional[int] = None
         self.embeds: list[discord.Embed] = []
         self.select: Optional[discord.ui.Select] = None
@@ -370,7 +422,7 @@ class LojaView(discord.ui.View):
 
         # ── Embed ──
         titulo = f"🛒 {caminho}" if caminho else "🛒 Loja"
-        descricao = (atual["descricao"] + "\n\n") if atual and atual["descricao"] else ""
+        descricao = (_cortar(atual["descricao"], DESCRICAO_MAX) + "\n\n") if atual and atual["descricao"] else ""
         linhas = []
         for tipo, obj in fatia:
             if tipo == "c":
@@ -402,7 +454,7 @@ class LojaView(discord.ui.View):
                         label=obj["nome"][:100],
                         value=f"c:{obj['id']}",
                         description=(obj["descricao"] or "Categoria")[:100],
-                        emoji=_emoji_select(obj["icone"]) or "📁",
+                        emoji=(not self.icones_padrao and _emoji_select(obj["icone"])) or "📁",
                     ))
                 else:
                     estoque = _estoque_txt(obj["estoque"], obj["vendidos"], ilimitado="∞")
@@ -410,7 +462,7 @@ class LojaView(discord.ui.View):
                         label=obj["nome"][:100],
                         value=f"i:{obj['id']}",
                         description=f"{obj['preco']} 💵 · {estoque}"[:100],
-                        emoji=_emoji_select(obj["icone"]) or "🛍️",
+                        emoji=(not self.icones_padrao and _emoji_select(obj["icone"])) or "🛍️",
                     ))
             self.select = discord.ui.Select(placeholder="Selecione uma categoria ou item...", options=opcoes, row=0)
             self.select.callback = self._escolheu
@@ -437,31 +489,26 @@ class LojaView(discord.ui.View):
     async def _escolheu(self, interaction: discord.Interaction):
         tipo, _, valor = self.select.values[0].partition(":")
         if tipo == "c":
-            nova = LojaView(self.guild_id, int(valor))
-        else:
-            nova = ItemView(self.guild_id, int(valor), self.categoria_id, self.pagina, interaction.user.id)
-            if not nova.valido:
-                atualizada = LojaView(self.guild_id, self.categoria_id, self.pagina)
-                await interaction.response.edit_message(embeds=atualizada.embeds, view=atualizada)
-                await interaction.followup.send("❌ Esse item não está mais disponível.", ephemeral=True)
-                return
+            await _exibir(interaction, int(valor))
+            return
+        nova = ItemView(self.guild_id, int(valor), self.categoria_id, self.pagina, interaction.user.id)
+        if not nova.valido:
+            await _exibir(interaction, self.categoria_id, self.pagina)
+            await interaction.followup.send("❌ Esse item não está mais disponível.", ephemeral=True)
+            return
         await interaction.response.edit_message(embeds=nova.embeds, view=nova)
 
     async def _voltar(self, interaction: discord.Interaction):
-        nova = LojaView(self.guild_id, self.parent_id)
-        await interaction.response.edit_message(embeds=nova.embeds, view=nova)
+        await _exibir(interaction, self.parent_id)
 
     async def _inicio(self, interaction: discord.Interaction):
-        nova = LojaView(self.guild_id)
-        await interaction.response.edit_message(embeds=nova.embeds, view=nova)
+        await _exibir(interaction)
 
     async def _anterior(self, interaction: discord.Interaction):
-        nova = LojaView(self.guild_id, self.categoria_id, self.pagina - 1)
-        await interaction.response.edit_message(embeds=nova.embeds, view=nova)
+        await _exibir(interaction, self.categoria_id, self.pagina - 1)
 
     async def _proxima(self, interaction: discord.Interaction):
-        nova = LojaView(self.guild_id, self.categoria_id, self.pagina + 1)
-        await interaction.response.edit_message(embeds=nova.embeds, view=nova)
+        await _exibir(interaction, self.categoria_id, self.pagina + 1)
 
 
 class ItemView(discord.ui.View):
@@ -507,12 +554,12 @@ class ItemView(discord.ui.View):
 
         self.embed = discord.Embed(
             title=_nome_exibido(item["icone"], item["nome"])[:256],
-            description=item["descricao"],
+            description=_cortar(item["descricao"], 4000),
             color=COR,
         )
         self.embed.add_field(name="Preço", value=f"{item['preco']} 💵", inline=True)
         self.embed.add_field(name="Estoque", value=_estoque_txt(item["estoque"], item["vendidos"]), inline=True)
-        self.embed.add_field(name="Categoria", value=caminho, inline=False)
+        self.embed.add_field(name="Categoria", value=_cortar(caminho, 1024), inline=False)
         if ja_tem:
             self.embed.add_field(name="Status", value="✅ Você já possui este item.", inline=False)
         self.embeds = [self.embed]
@@ -546,8 +593,7 @@ class ItemView(discord.ui.View):
         print(f"[Loja] {interaction.user} comprou '{item['nome']}' na guild {self.guild_id}.")
 
     async def _voltar(self, interaction: discord.Interaction):
-        nova = LojaView(self.guild_id, self.voltar_cat, self.voltar_pag)
-        await interaction.response.edit_message(embeds=nova.embeds, view=nova)
+        await _exibir(interaction, self.voltar_cat, self.voltar_pag)
 
 
 class ConfirmarView(discord.ui.View):
@@ -616,12 +662,16 @@ class LojaCog(commands.Cog):
         interaction: discord.Interaction,
         nome: str,
         pai: Optional[int] = None,
-        descricao: Optional[str] = None,
+        descricao: Optional[app_commands.Range[str, 1, DESCRICAO_MAX]] = None,
         icone: Optional[str] = None,
     ):
         nome = nome.strip()
         if not nome or len(nome) > 80:
             await interaction.response.send_message("❌ O nome deve ter entre 1 e 80 caracteres.", ephemeral=True)
+            return
+        icone = (icone or "").strip() or None
+        if icone and not _parece_emoji(icone):
+            await interaction.response.send_message(MSG_ICONE_INVALIDO, ephemeral=True)
             return
 
         gid = interaction.guild_id
@@ -648,9 +698,9 @@ class LojaCog(commands.Cog):
         embed = discord.Embed(title="✅ Categoria criada", color=COR)
         embed.add_field(name="Nome", value=_nome_exibido(icone, nome), inline=True)
         embed.add_field(name="ID", value=f"#{novo_id}", inline=True)
-        embed.add_field(name="Local", value=caminho, inline=False)
+        embed.add_field(name="Local", value=_cortar(caminho, 1024), inline=False)
         if descricao:
-            embed.add_field(name="Descrição", value=descricao, inline=False)
+            embed.add_field(name="Descrição", value=_cortar(descricao, 1024), inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
         print(f"[Loja] Categoria '{nome}' criada na guild {gid} por {interaction.user}.")
 
@@ -669,10 +719,15 @@ class LojaCog(commands.Cog):
         interaction: discord.Interaction,
         categoria: int,
         novo_nome: Optional[str] = None,
-        descricao: Optional[str] = None,
+        descricao: Optional[app_commands.Range[str, 1, DESCRICAO_MAX]] = None,
         icone: Optional[str] = None,
         pai: Optional[int] = None,
     ):
+        icone = (icone or "").strip() or None
+        if icone and not _parece_emoji(icone):
+            await interaction.response.send_message(MSG_ICONE_INVALIDO, ephemeral=True)
+            return
+
         gid = interaction.guild_id
         erro = None
         caminho = None
@@ -815,7 +870,7 @@ class LojaCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         nome: str,
-        descricao: str,
+        descricao: app_commands.Range[str, 1, DESCRICAO_MAX],
         preco: int,
         estoque: int = -1,
         icone: Optional[str] = None,
@@ -830,6 +885,10 @@ class LojaCog(commands.Cog):
             return
         if estoque == 0:
             await interaction.response.send_message("❌ Estoque não pode ser zero. Use -1 para ilimitado.", ephemeral=True)
+            return
+        icone = (icone or "").strip() or None
+        if icone and not _parece_emoji(icone):
+            await interaction.response.send_message(MSG_ICONE_INVALIDO, ephemeral=True)
             return
 
         gid = interaction.guild_id
@@ -857,8 +916,8 @@ class LojaCog(commands.Cog):
         embed.add_field(name="Nome", value=_nome_exibido(icone, nome), inline=True)
         embed.add_field(name="Preço", value=f"{preco} flingers", inline=True)
         embed.add_field(name="Estoque", value="Ilimitado" if estoque == -1 else str(estoque), inline=True)
-        embed.add_field(name="Categoria", value=caminho, inline=False)
-        embed.add_field(name="Descrição", value=descricao, inline=False)
+        embed.add_field(name="Categoria", value=_cortar(caminho, 1024), inline=False)
+        embed.add_field(name="Descrição", value=_cortar(descricao, 1024), inline=False)
         embed.set_footer(text=f"ID do item: #{novo_id}")
         await interaction.response.send_message(embed=embed, ephemeral=True)
         print(f"[Loja] Item '{nome}' criado na guild {gid} por {interaction.user}.")
@@ -898,12 +957,17 @@ class LojaCog(commands.Cog):
         interaction: discord.Interaction,
         item: int,
         novo_nome: Optional[str] = None,
-        descricao: Optional[str] = None,
+        descricao: Optional[app_commands.Range[str, 1, DESCRICAO_MAX]] = None,
         preco: Optional[int] = None,
         estoque: Optional[int] = None,
         icone: Optional[str] = None,
         categoria: Optional[int] = None,
     ):
+        icone = (icone or "").strip() or None
+        if icone and not _parece_emoji(icone):
+            await interaction.response.send_message(MSG_ICONE_INVALIDO, ephemeral=True)
+            return
+
         gid = interaction.guild_id
         erro = None
         novos = caminho = None
@@ -950,8 +1014,8 @@ class LojaCog(commands.Cog):
         embed.add_field(name="Nome", value=_nome_exibido(novos["icone"], novos["nome"]), inline=True)
         embed.add_field(name="Preço", value=f"{novos['preco']} flingers", inline=True)
         embed.add_field(name="Estoque", value="Ilimitado" if novos["estoque"] == -1 else str(novos["estoque"]), inline=True)
-        embed.add_field(name="Categoria", value=caminho, inline=False)
-        embed.add_field(name="Descrição", value=novos["descricao"], inline=False)
+        embed.add_field(name="Categoria", value=_cortar(caminho, 1024), inline=False)
+        embed.add_field(name="Descrição", value=_cortar(novos["descricao"], 1024), inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
         print(f"[Loja] Item #{item} editado na guild {gid} por {interaction.user}.")
 
@@ -961,8 +1025,7 @@ class LojaCog(commands.Cog):
 
     @app_commands.command(name="loja", description="Navegue pela loja.")
     async def loja(self, interaction: discord.Interaction):
-        view = LojaView(interaction.guild_id)
-        await interaction.response.send_message(embeds=view.embeds, view=view, ephemeral=True)
+        await _exibir(interaction, nova_mensagem=True)
 
     @app_commands.command(name="loja_comprar", description="Compra um item da loja.")
     @app_commands.describe(item="Item a comprar")
@@ -1007,7 +1070,7 @@ class LojaCog(commands.Cog):
             description=f"{interaction.user.mention} usou **{row['nome']}**.",
             color=discord.Color.orange(),
         )
-        embed.add_field(name="Descrição", value=row["descricao"], inline=False)
+        embed.add_field(name="Descrição", value=_cortar(row["descricao"], 1024), inline=False)
         await interaction.response.send_message(embed=embed)
         print(f"[Loja] {interaction.user} usou '{row['nome']}' na guild {guild_id}.")
 
@@ -1039,14 +1102,17 @@ class LojaCog(commands.Cog):
                 value="+1 slot de quest ativo, para anime e mangá.",
                 inline=False,
             )
-        for r in itens[:24 if tem_slot else 25]:
+        visiveis = itens[:24 if tem_slot else 25]
+        for n, r in enumerate(visiveis):
             caminho = _caminho(mapa, r["categoria_id"])
-            valor = r["descricao"] + (f"\n`{caminho}`" if caminho else "")
-            embed.add_field(
-                name=f"{_nome_exibido(r['icone'], r['nome'])} (x{r['qtd']})"[:256],
-                value=valor[:1024],
-                inline=False,
-            )
+            nome = f"{_nome_exibido(r['icone'], r['nome'])} (x{r['qtd']})"[:256]
+            valor = _cortar(r["descricao"], 200) + (f"\n`{_cortar(caminho, 200)}`" if caminho else "")
+            if len(embed) + len(nome) + len(valor) > 5900:   # o Discord aceita 6000 no embed todo
+                visiveis = visiveis[:n]
+                break
+            embed.add_field(name=nome, value=valor, inline=False)
+        if len(visiveis) < len(itens):
+            embed.set_footer(text=f"Use /usar_item para usar um item. (+{len(itens) - len(visiveis)} não mostrados)")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(name="transferir_flingers", description="Transfere flingers para outro usuário.")

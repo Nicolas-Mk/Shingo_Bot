@@ -11,6 +11,7 @@ from utils.ui_v2 import criar_aviso, formatar_nome, separador
 from utils.ranking_view import RankingView
 from database.db_manager import UserManager
 from cogs.config_cog import get_config, modulo_ativo
+from utils.erros import erros
 
 DB_PATH = "usuarios.db"
 
@@ -260,7 +261,7 @@ class EconomyCog(commands.Cog):
         try:
             await asyncio.to_thread(_ativar_wal)
         except sqlite3.Error as e:
-            print(f"[Economy] Não consegui ativar o modo WAL: {e}")
+            erros.registrar(e, "Não consegui ativar o modo WAL")
 
     def cog_unload(self):
         if self._loop_task and not self._loop_task.done():
@@ -303,56 +304,77 @@ class EconomyCog(commands.Cog):
         while True:
             await asyncio.sleep(random.randint(*GERADOR_INTERVALO_SEGUNDOS))
 
-            for guild in self.bot.guilds:
-                estado   = self._estado(guild.id)
-                canal_id = get_config(guild.id, "canal_economia")
+            # try por servidor: um canal sem permissão ou o banco travado não derruba o
+            # gerador nem impede os outros servidores de receberem o desafio
+            for guild in list(self.bot.guilds):
+                try:
+                    await self._postar_desafio(guild)
+                except Exception as e:
+                    erros.registrar(e, "Erro ao postar desafio de digitação", guild=guild)
 
-                if not canal_id or not modulo_ativo(guild.id, "gerador"):
-                    continue
+    async def _postar_desafio(self, guild: discord.Guild):
+        """Posta um desafio de digitação no servidor, se for a hora."""
+        estado   = self._estado(guild.id)
+        canal_id = get_config(guild.id, "canal_economia")
 
-                agora = datetime.now(timezone.utc)
+        if not canal_id or not modulo_ativo(guild.id, "gerador"):
+            return
 
-                # Respeita cooldown se o último desafio expirou sem resposta
-                if estado["cooldown_ate"] and agora < estado["cooldown_ate"]:
-                    continue
+        agora = datetime.now(timezone.utc)
 
-                # Não posta se já há desafio ativo nesta guild
-                if estado["can_win"]:
-                    continue
+        # Respeita cooldown se o último desafio expirou sem resposta
+        if estado["cooldown_ate"] and agora < estado["cooldown_ate"]:
+            return
 
-                channel = self.bot.get_channel(canal_id)
-                if not channel:
-                    continue
+        # Não posta se já há desafio ativo nesta guild
+        if estado["can_win"]:
+            return
 
-                texto, recompensa, nivel = self.gerar_texto_aleatorio()
-                estado["texto"]       = texto
-                estado["reward"]      = recompensa
-                estado["can_win"]     = True
-                estado["posted_at"]   = agora
-                estado["cooldown_ate"] = None
+        channel = self.bot.get_channel(canal_id)
+        if not channel:
+            return
 
-                minutos_resposta = GERADOR_TEMPO_RESPOSTA_SEGUNDOS // 60
+        texto, recompensa, nivel = self.gerar_texto_aleatorio()
+        estado["texto"]       = texto
+        estado["reward"]      = recompensa
+        estado["can_win"]     = True
+        estado["posted_at"]   = agora
+        estado["cooldown_ate"] = None
 
-                file_image = criar_imagem_texto(texto)
-                await channel.send(
-                    f"**Desafio de digitação!** (Nível: {nivel})\n"
-                    f"Digite exatamente o texto para ganhar {recompensa} flingers! Você tem **{minutos_resposta} minutos**.\n",
-                    file=file_image
-                )
+        minutos_resposta = GERADOR_TEMPO_RESPOSTA_SEGUNDOS // 60
+
+        try:
+            file_image = criar_imagem_texto(texto)
+            await channel.send(
+                f"**Desafio de digitação!** (Nível: {nivel})\n"
+                f"Digite exatamente o texto para ganhar {recompensa} flingers! Você tem **{minutos_resposta} minutos**.\n",
+                file=file_image
+            )
+        except Exception:
+            # ninguém viu o desafio: desfaz, senão ele "expira" e bloqueia os próximos
+            estado["texto"]     = None
+            estado["reward"]    = 0
+            estado["can_win"]   = False
+            estado["posted_at"] = None
+            raise
 
     @commands.Cog.listener()
     async def on_ready(self):
         """Inicia o loop do gerador após o bot estar pronto."""
         if self._loop_task is None or self._loop_task.done():
-            self._loop_task = asyncio.ensure_future(self.contador_economia_loop())
+            self._loop_task = erros.vigiar(
+                asyncio.ensure_future(self.contador_economia_loop()),
+                "LOOP PAROU: contador_economia_loop (desafios de digitação)",
+            )
 
     @tasks.loop(seconds=30)
+    @erros.loop_resistente
     async def verificar_expiracao_loop(self):
         """Verifica se algum desafio ativo expirou sem resposta."""
         await self.bot.wait_until_ready()
         agora = datetime.now(timezone.utc)
 
-        for guild_id, estado in self.guilds_estado.items():
+        for guild_id, estado in list(self.guilds_estado.items()):
             if not estado["can_win"] or estado["posted_at"] is None:
                 continue
 
@@ -361,19 +383,21 @@ class EconomyCog(commands.Cog):
                 continue
 
             # Expirou
-            canal_id = get_config(guild_id, "canal_economia")
             estado["can_win"]      = False
             estado["texto"]        = None
             estado["reward"]       = 0
             estado["posted_at"]    = None
             estado["cooldown_ate"] = agora + timedelta(hours=GERADOR_COOLDOWN_EXPIRACAO_HORAS)
 
-            if canal_id:
-                channel = self.bot.get_channel(canal_id)
+            try:
+                canal_id = get_config(guild_id, "canal_economia")
+                channel  = self.bot.get_channel(canal_id) if canal_id else None
                 if channel:
                     await channel.send(
                         f"⏰ Tempo esgotado! Ninguém digitou o texto. O próximo desafio será em **{GERADOR_COOLDOWN_EXPIRACAO_HORAS} hora(s)**."
                     )
+            except Exception as e:
+                erros.registrar(e, "Erro ao avisar que o desafio expirou", guild=guild_id)
             print(f"[Economy] Desafio expirado na guild {guild_id}. Próximo em {GERADOR_COOLDOWN_EXPIRACAO_HORAS} hora(s).")
 
     # ──────────────────────────────────────────
@@ -394,13 +418,14 @@ class EconomyCog(commands.Cog):
         if estado["can_win"] and estado["texto"] is not None:
             if message.content.strip().lower() == estado["texto"].lower():
                 reward = estado["reward"]
+                # Paga antes de encerrar: se o banco falhar, o desafio continua valendo
+                UserManager.adicionar_flingers(message.author.id, message.guild.id, reward)
                 estado["can_win"]    = False
                 estado["texto"]      = None
                 estado["reward"]     = 0
                 estado["posted_at"]  = None
                 estado["cooldown_ate"] = None
 
-                UserManager.adicionar_flingers(message.author.id, message.guild.id, reward)
                 await message.channel.send(
                     f"🎉 {message.author.mention} digitou primeiro o texto correto e ganhou {reward} flingers!"
                 )
@@ -615,7 +640,7 @@ class EconomyCog(commands.Cog):
             )
         except Exception as e:
             self.ultimo_roubo.pop((ladrao.id, guild_id), None)
-            print(f"[Economy] Erro no /roubar: {e!r}")
+            erros.registrar(e, "Erro no /roubar")
             await interaction.followup.send(
                 view=_erro("Roubo não realizado", "Algo deu errado ao processar o roubo. Tente de novo.")
             )

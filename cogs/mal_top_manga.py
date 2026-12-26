@@ -1,10 +1,6 @@
 import json
-import os
-import logging
 import sqlite3
 import asyncio
-import aiohttp
-from datetime import timezone, timedelta
 
 import discord
 from discord.ext import commands
@@ -12,11 +8,9 @@ from discord import app_commands
 
 from cogs.config_cog import get_config
 from cogs.utils.filtros_utils import GENEROS, ids_filtrados
-
-logger = logging.getLogger(__name__)
-
-MAL_API_BASE = "https://api.myanimelist.net/v2"
-BRASILIA = timezone(timedelta(hours=-3))
+from cogs.utils.titulos_utils import obter_titulos
+from database.mal_repo import carregar_usuarios
+from utils.erros import erros
 
 PONTOS_TOP = 0.2         # pontos por aparecer nos favoritos do MAL de um membro
 MIN_MEMBROS = 5         # mínimo de membros que leram p/ entrar na média
@@ -28,14 +22,6 @@ TITULO_MAX = 80          # corta títulos muito longos para a linha caber bonita
 # ──────────────────────────────────────────────────────────────────
 #  Helpers de banco (bloqueantes: chame via asyncio.to_thread)
 # ──────────────────────────────────────────────────────────────────
-
-def carregar_usuarios(guild_id: int) -> list[str]:
-    with sqlite3.connect("usuarios.db") as conn:
-        c = conn.cursor()
-        c.execute("SELECT username FROM mal_usuarios WHERE guild_id = ?", (guild_id,))
-        rows = c.fetchall()
-    return [r[0] for r in rows]
-
 
 def carregar_snapshots_manga(username: str) -> list[dict]:
     with sqlite3.connect("usuarios.db") as conn:
@@ -54,8 +40,8 @@ def carregar_snapshots_manga(username: str) -> list[dict]:
             snap["item_id"] = item_id
             snap["is_favorite"] = bool(is_fav)
             result.append(snap)
-        except Exception:
-            pass
+        except Exception as e:
+            erros.registrar(e, "ao ler um snapshot de mangá")
     return result
 
 
@@ -115,122 +101,12 @@ def calcular_ranking(todos_snapshots: dict[str, list[dict]]) -> list[dict]:
 
 
 # ──────────────────────────────────────────────────────────────────
-#  Busca títulos e capas na API do MAL (com fallback no AniList)
-# ──────────────────────────────────────────────────────────────────
-
-ANILIST_API = "https://graphql.anilist.co"
-
-_ANILIST_QUERY = """
-query ($idMal: Int, $type: MediaType) {
-  Media(idMal: $idMal, type: $type) {
-    title { romaji english }
-    coverImage { medium large }
-  }
-}
-"""
-
-
-async def buscar_titulo_anilist(
-    session: aiohttp.ClientSession,
-    item_id: str,
-    tipo: str,  # "ANIME" ou "MANGA"
-) -> dict | None:
-    """Fallback via AniList (usa o próprio id do MAL através do campo idMal)."""
-    try:
-        async with session.post(
-            ANILIST_API,
-            json={
-                "query": _ANILIST_QUERY,
-                "variables": {"idMal": int(item_id), "type": tipo},
-            },
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            if resp.status != 200:
-                return None
-            data = await resp.json()
-            media = (data or {}).get("data", {}).get("Media")
-            if not media:
-                return None
-            titulo = media.get("title", {})
-            capa = media.get("coverImage", {})
-            return {
-                "title": titulo.get("english") or titulo.get("romaji"),
-                "image_url": capa.get("medium") or capa.get("large"),
-            }
-    except Exception:
-        return None
-
-
-async def buscar_titulos_mal(
-    session: aiohttp.ClientSession,
-    item_ids: list[str],
-    mal_client_id: str,
-) -> dict[str, dict]:
-    headers = {"X-MAL-CLIENT-ID": mal_client_id or os.getenv("MAL_CLIENT_ID", "")}
-    titulos = {}
-
-    async def fetch_one(item_id: str):
-        url = f"{MAL_API_BASE}/manga/{item_id}"
-        params = {"fields": "title,main_picture"}
-
-        try:
-            async with session.get(
-                url, params=params, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=8)
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    titulos[item_id] = {
-                        "title": data.get("title", f"Mangá #{item_id}"),
-                        "image_url": (
-                            data.get("main_picture", {}).get("medium")
-                            or data.get("main_picture", {}).get("large")
-                        ),
-                    }
-                    return
-
-                logger.warning(
-                    "MAL API retornou status %s ao buscar mangá %s, tentando AniList",
-                    resp.status, item_id,
-                )
-
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            logger.warning(
-                "Timeout/erro de rede ao buscar mangá %s na MAL, tentando AniList: %s",
-                item_id, e,
-            )
-
-        # MAL falhou (timeout, rate limit, erro não recuperável etc.):
-        # tenta o AniList direto, sem ficar reinsistindo na MAL
-        info = await buscar_titulo_anilist(session, item_id, "MANGA")
-        if info and info.get("title"):
-            titulos[item_id] = info
-            return
-
-        logger.warning(
-            "Falha ao buscar mangá %s tanto na MAL quanto no AniList, usando placeholder",
-            item_id,
-        )
-        titulos[item_id] = {"title": f"Mangá #{item_id}", "image_url": None}
-
-    sem = asyncio.Semaphore(3)
-
-    async def fetch_with_sem(item_id):
-        async with sem:
-            await fetch_one(item_id)
-            await asyncio.sleep(0.5)
-
-    await asyncio.gather(*[fetch_with_sem(iid) for iid in item_ids])
-    return titulos
-
-
-# ──────────────────────────────────────────────────────────────────
 #  Montagem do embed por página
 # ──────────────────────────────────────────────────────────────────
 
 def build_embed(
     ranking: list[dict],
-    titulos: dict[str, dict],
+    titulos: dict[str, str],
     page: int,
     total_pages: int,
     num_usuarios: int,
@@ -250,7 +126,7 @@ def build_embed(
     for i, entry in enumerate(itens_pagina):
         pos = start + i + 1
         item_id = entry["item_id"]
-        titulo = titulos.get(item_id, {}).get("title", f"Mangá #{item_id}")
+        titulo = titulos.get(item_id, f"Mangá #{item_id}")
         if len(titulo) > TITULO_MAX:
             titulo = titulo[:TITULO_MAX - 1].rstrip() + "…"
         titulo = titulo.replace("[", "(").replace("]", ")")
@@ -310,7 +186,7 @@ class MangaSelect(discord.ui.Select):
         opcoes = []
         for entry in itens:
             item_id = entry["item_id"]
-            titulo = self.ranking_view.titulos.get(item_id, {}).get("title", f"Mangá #{item_id}")
+            titulo = self.ranking_view.titulos.get(item_id, f"Mangá #{item_id}")
             opcoes.append(discord.SelectOption(label=titulo[:100], value=item_id))
 
         self.options = opcoes
@@ -328,7 +204,7 @@ class MangaSelect(discord.ui.Select):
             await interaction.response.send_message("Mangá não encontrado no ranking.", ephemeral=True)
             return
 
-        titulo = self.ranking_view.titulos.get(item_id, {}).get("title", f"Mangá #{item_id}")
+        titulo = self.ranking_view.titulos.get(item_id, f"Mangá #{item_id}")
         notas_por_membro = entry.get("notas_por_membro", {})
 
         if not notas_por_membro:
@@ -361,7 +237,7 @@ class RankingMangaView(discord.ui.View):
     def __init__(
         self,
         ranking: list[dict],
-        titulos: dict[str, dict],
+        titulos: dict[str, str],
         num_usuarios: int,
         autor_id: int,
     ):
@@ -519,12 +395,7 @@ class MalTopMangaCog(commands.Cog):
             )
             return
 
-        async with aiohttp.ClientSession() as session:
-            titulos = await buscar_titulos_mal(
-                session,
-                [entry["item_id"] for entry in ranking],
-                os.getenv("MAL_CLIENT_ID", ""),
-            )
+        titulos = await obter_titulos("manga", [entry["item_id"] for entry in ranking])
 
         view = RankingMangaView(
             ranking=ranking,
@@ -536,25 +407,6 @@ class MalTopMangaCog(commands.Cog):
         # o "content" continua na mensagem ao trocar de página
         extra = {"content": " · ".join(filtros)} if filtros else {}
         await interaction.followup.send(embed=view.embed_atual(), view=view, **extra)
-
-    @mal_top_servidor_manga.error
-    async def mal_top_servidor_manga_error(self, interaction: discord.Interaction, error):
-        original = getattr(error, "original", error)
-
-        # interação já expirada (10062) ou webhook inexistente (10015): não há mais como
-        # responder ao usuário, então só registra no log (evita o traceback em cascata)
-        if isinstance(original, discord.NotFound) and original.code in (10062, 10015):
-            print("[MalTopManga] A interação expirou antes de ser respondida (event loop ocupado?).")
-            return
-
-        msg = f"Ocorreu um erro ao gerar o ranking: `{original}`"
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=True)
-            else:
-                await interaction.response.send_message(msg, ephemeral=True)
-        except discord.HTTPException:
-            pass
 
 
 async def setup(bot: commands.Bot):

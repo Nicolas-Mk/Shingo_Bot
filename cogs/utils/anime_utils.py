@@ -31,6 +31,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 from PIL import Image
+from utils.erros import ErroServicoExterno, erros
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 DB_PATH = "usuarios.db"       # mesmo banco do resto do bot
@@ -367,6 +368,12 @@ def _resolver_conta(discord_id: int, guild_id: int,
     return contas[0], None
 
 
+# Contas com a grafia cadastrada, para um nome digitado de qualquer jeito (o próprio nome entra
+# também). Use em "username IN (...)", passando o nome 2x: um COLLATE NOCASE direto em
+# mal_snapshots anula o índice (username, tipo) e lê a tabela toda.
+SQL_GRAFIAS_DA_CONTA = "SELECT username FROM mal_usuarios WHERE username = ? COLLATE NOCASE UNION SELECT ?"
+
+
 def _ids_vistos(username: str) -> tuple[list[int], int, str | None]:
     """
     Retorna (ids_excluidos, total_na_lista, ultima_atualizacao).
@@ -375,8 +382,8 @@ def _ids_vistos(username: str) -> tuple[list[int], int, str | None]:
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             f"SELECT item_id, snapshot, updated_at FROM {TABLE} "
-            "WHERE username = ? COLLATE NOCASE AND tipo = 'anime'",
-            (username,),
+            f"WHERE username IN ({SQL_GRAFIAS_DA_CONTA}) AND tipo = 'anime'",
+            (username, username),
         ).fetchall()
     conn.close()
 
@@ -432,16 +439,17 @@ def _contar_plan(mal_ids: list[int], tipo: str, status_plan: str) -> dict[int, i
     marks = ",".join("?" * len(mal_ids))
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            f"SELECT CAST(item_id AS INTEGER), COUNT(*) FROM {TABLE} "
-            f"WHERE tipo = ? AND CAST(item_id AS INTEGER) IN ({marks}) "
+            # item_id é TEXT: comparar como texto usa o índice (tipo, item_id); um CAST o anularia
+            f"SELECT item_id, COUNT(*) FROM {TABLE} "
+            f"WHERE tipo = ? AND item_id IN ({marks}) "
             "AND COALESCE(json_extract(snapshot, '$.status'), "
             "             json_extract(snapshot, '$.list_status.status'), "
             "             json_extract(snapshot, '$.my_list_status.status')) = ? "
             "GROUP BY 1",
-            (tipo, *mal_ids, status_plan),
+            (tipo, *map(str, mal_ids), status_plan),
         ).fetchall()
     conn.close()
-    return dict(rows)
+    return {int(item_id): n for item_id, n in rows}
 
 
 def _ordem_ponderada(media: list[dict], contagem: dict[int, int], mods=None) -> list[dict]:
@@ -855,8 +863,11 @@ class AnimeUtils:
         try:
             user = self.bot.get_user(discord_id) or await self.bot.fetch_user(discord_id)
             await user.send(texto)
-        except discord.HTTPException:
+        except discord.Forbidden:
             pass  # DM fechada
+        except (discord.HTTPException, aiohttp.ClientError, OSError) as e:
+            # não propaga: quem chama ainda tem outras DMs e anúncios já pagos para enviar
+            erros.registrar(e, "ao enviar uma DM", usuario=discord_id)
 
     async def canal(self, canal_id: int):
         """Canal pelo id (cache ou API); None se não existir/sem acesso."""
@@ -864,7 +875,8 @@ class AnimeUtils:
         if canal is None:
             try:
                 canal = await self.bot.fetch_channel(canal_id)
-            except discord.HTTPException:
+            except discord.HTTPException as e:
+                erros.registrar(e, "ao buscar um canal", canal=canal_id)
                 return None
         return canal
 
@@ -878,8 +890,8 @@ class AnimeUtils:
             return
         try:
             await canal.send(texto)
-        except discord.HTTPException:
-            pass  # sem permissão para falar no canal
+        except discord.HTTPException as e:
+            erros.registrar(e, "ao avisar no canal do MAL", guild=guild_id, canal=canal_id)
 
     async def capa_quadrada(self, url: str | None) -> bytes | None:
         """Baixa a capa e devolve o PNG pronto para o Thumbnail (None se falhar)."""
@@ -891,7 +903,7 @@ class AnimeUtils:
                 raw = await resp.read()
             return await asyncio.to_thread(_capa_quadrada, raw)
         except Exception as e:
-            print(f"[AnimeQuest] Falha ao preparar a capa: {e!r}")
+            erros.registrar(e, "Falha ao preparar a capa")
             return None
 
     # ---- AniList ----
@@ -922,15 +934,15 @@ class AnimeUtils:
                         await asyncio.sleep(1.5 * tentativa)
                         continue
                     if resp.status >= 400:
-                        raise RuntimeError(f"AniList HTTP {resp.status}")  # não repete
+                        raise ErroServicoExterno(f"AniList HTTP {resp.status}")  # não repete
                     body = await resp.json()
                     if "errors" in body:
-                        raise RuntimeError(body["errors"])                 # não repete
+                        raise ErroServicoExterno(body["errors"])                 # não repete
                     return body["data"]["Page"]
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 ultimo_erro = e
                 await asyncio.sleep(1.5 * tentativa)
-        raise RuntimeError(f"AniList indisponível: {ultimo_erro!r}")
+        raise ErroServicoExterno(f"AniList indisponível: {ultimo_erro!r}")
 
     @staticmethod
     def prequel_pendente(anime: dict, vistos: set[int]) -> bool:

@@ -9,6 +9,7 @@ informações em texto com a capa à direita e o botão de aceitar dentro do pr�
 import asyncio
 import random
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -40,6 +41,8 @@ from cogs.utils.manga_utils import (
     _view_estatica_manga,
 )
 from cogs.utils.modificadores import obter_modificadores
+from utils.banco import gravar_com_retentativa
+from utils.erros import erros
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 # Só um pedido fica aberto por servidor: quando sai o próximo, o anterior expira.
@@ -317,6 +320,8 @@ class MangaPedidoCog(commands.Cog):
         self.view_pedido: MangaPedidoView | None = None
         # message_id -> dict do card completo, incluindo capa_png (ver CACHE_PEDIDOS_MAX)
         self._cache_pedidos: dict[int, dict] = {}
+        # guild_id -> timestamp: segura o próximo pedido quando a agenda não pôde ser gravada
+        self._segurar_ate: dict[int, float] = {}
 
     async def cog_load(self):
         await self.util.iniciar()
@@ -340,13 +345,15 @@ class MangaPedidoCog(commands.Cog):
         try:
             devidos = await asyncio.to_thread(_guildas_com_pedido_devido)
         except Exception as e:
-            print(f"[MangaQuest] Erro ao ver pedidos da guilda: {e}")
+            erros.registrar(e, "Erro ao ver pedidos da guilda")
             return
         for guild_id, canal_id in devidos:
+            if self._segurar_ate.get(guild_id, 0) > time.time():
+                continue
             try:
                 await self._publicar_pedido(guild_id, canal_id)
             except Exception as e:
-                print(f"[MangaQuest] Erro ao publicar pedido (guild {guild_id}): {e}")
+                erros.registrar(e, f"Erro ao publicar pedido (guild {guild_id})")
 
     @pedidos_guilda.before_loop
     async def _antes_dos_pedidos(self):
@@ -403,13 +410,23 @@ class MangaPedidoCog(commands.Cog):
                     view=MangaPedidoView(self, dados), **_anexos(BANNER_PEDIDO_MANGA, dados)
                 )
             except discord.HTTPException as e:
-                print(f"[MangaQuest] Pedido da guilda: não consegui postar em {canal_id}: {e}")
+                erros.registrar(e, f"Pedido da guilda: não consegui postar em {canal_id}")
                 return False
 
             self._guardar_dados(msg.id, dados)
-            anteriores = await asyncio.to_thread(
-                _registrar_pedido, guild_id, canal_id, msg.id, manga, volumes, recompensa, prazo
-            )
+            try:
+                anteriores = await asyncio.to_thread(
+                    _registrar_pedido, guild_id, canal_id, msg.id, manga, volumes, recompensa, prazo
+                )
+            except Exception as e:
+                # sem registro o botão não funciona, e a nova tentativa publicaria outro pedido
+                erros.registrar(e, "Erro ao registrar o pedido da guilda, apagando a mensagem")
+                self._cache_pedidos.pop(msg.id, None)
+                try:
+                    await msg.delete()
+                except discord.HTTPException as e2:
+                    erros.registrar(e2, f"Erro ao apagar o pedido não registrado ({msg.id})")
+                return False
             delay = _delay_normal()
             print(f"[MangaQuest] Pedido da guilda publicado (guild {guild_id}): "
                   f"{manga['idMal']} '{dados['titulo']}', próximo em ~{delay}")
@@ -418,7 +435,12 @@ class MangaPedidoCog(commands.Cog):
                 await self._marcar_pedido_expirado(canal_ant, msg_ant)
             return True
         finally:
-            await asyncio.to_thread(_reagendar_pedido, guild_id, delay)
+            # sem a agenda gravada o pedido continuaria "devido" e sairia outro no próximo ciclo
+            if await gravar_com_retentativa("Agenda do pedido da guilda",
+                                            _reagendar_pedido, guild_id, delay):
+                self._segurar_ate.pop(guild_id, None)
+            else:
+                self._segurar_ate[guild_id] = time.time() + delay.total_seconds()
 
     async def _marcar_pedido_expirado(self, canal_id: int, message_id: int):
         """Atualiza a mensagem de um pedido que ninguém aceitou (tira o botão)."""
@@ -520,8 +542,10 @@ class MangaPedidoCog(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
                 **_anexos(BANNER_PEDIDO_MANGA, dados, edicao=True),
             )
-        except discord.HTTPException:
-            pass
+        except discord.NotFound:
+            pass  # mensagem já apagada
+        except discord.HTTPException as e:
+            erros.registrar(e, "ao atualizar a mensagem do pedido")
 
         await responder(
             f"✅ Pedido aceito! **{info['titulo']}** vale **{info['recompensa']}** flingers. "

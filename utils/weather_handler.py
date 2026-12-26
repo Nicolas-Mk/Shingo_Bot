@@ -2,6 +2,7 @@ import unicodedata
 import aiohttp
 import discord
 from config import BOT_CONFIG, is_weather_api_configured
+from utils.erros import erros
 
 GEO_URL     = "https://api.openweathermap.org/geo/1.0/direct"
 WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
@@ -149,4 +150,5 @@ async def get_weather(cidade: str, estado: str | None = None, pais: str | None =
                 return embed, None
 
     except Exception as e:
-        return None, f"Erro ao buscar informações de clima: {e}"
+        erros.registrar(e, "ao consultar o clima")
+        return None, "Não consegui consultar o clima agora. Tente de novo em instantes."

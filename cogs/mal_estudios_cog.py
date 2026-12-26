@@ -1,6 +1,5 @@
 import asyncio
 import sqlite3
-import traceback
 from datetime import datetime, timezone
 
 import aiohttp
@@ -8,8 +7,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-# AJUSTE o nome do módulo para o arquivo onde está o MalTrackerCog.
-from cogs.mal_tracker import carregar_usuarios, MAL_API_BASE, MAL_CLIENT_ID, BRASILIA
+from cogs.mal_tracker import MAL_API_BASE, MAL_CLIENT_ID
+from database.mal_repo import carregar_usuarios
+from utils.mal_comum import BRASILIA
+from utils.erros import erros
+from utils.mal_api import mal_get
 
 # O Jikan público foi desativado (out/2026): os estúdios vêm da API oficial do MAL.
 PAUSA_MAL_ESTUDIOS: float = 1.0       # pausa entre animes no sync (segundos)
@@ -177,7 +179,7 @@ async def buscar_estudios_mal(
         espera = 2 * tentativa
 
         try:
-            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            async with mal_get(session, url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     return [
@@ -373,8 +375,7 @@ class MalEstudiosCog(commands.Cog):
                             salvar_estudios_anime(anime_id, estudios)
                     except Exception as e:
                         estudios = None
-                        print(f"[MAL Estúdios] ❌ Erro ao processar anime {anime_id}: {e}")
-                        traceback.print_exc()
+                        erros.registrar(e, f"Erro ao processar anime {anime_id}")
 
                     if estudios is None:
                         falhas += 1  # não marca; entra de novo na próxima execução
@@ -413,7 +414,7 @@ class MalEstudiosCog(commands.Cog):
             try:
                 await canal.send(msg)
             except Exception as e:
-                print(f"[MAL Estúdios] ⚠️  Não consegui avisar no canal: {e}")
+                erros.registrar(e, "Não consegui avisar no canal")
 
     @app_commands.command(
         name="mal_estudios_sync",
@@ -446,7 +447,9 @@ class MalEstudiosCog(commands.Cog):
             f"(~{minutos} min). Aviso aqui no canal quando terminar.",
             ephemeral=True,
         )
-        self._task_sync = asyncio.create_task(self._sincronizar_estudios(interaction.channel))
+        self._task_sync = erros.vigiar(
+            asyncio.create_task(self._sincronizar_estudios(interaction.channel)), "sync manual de estúdios"
+        )
         print(f"[MAL Estúdios] {interaction.user} disparou o sync de estúdios ({pendentes} pendente(s)).")
 
     # ──────────────────────────────────────────
@@ -469,8 +472,7 @@ class MalEstudiosCog(commands.Cog):
         try:
             await self._sincronizar_estudios(None)
         except Exception as e:
-            print(f"[MAL Estúdios] ❌ Erro no estudios_loop (tenta de novo no próximo ciclo): {e}")
-            traceback.print_exc()
+            erros.registrar(e, "Erro no estudios_loop (tenta de novo no próximo ciclo)")
 
     @estudios_loop.before_loop
     async def antes_do_loop_estudios(self):
@@ -480,8 +482,7 @@ class MalEstudiosCog(commands.Cog):
     async def estudios_loop_error(self, error: Exception):
         # Rede de segurança: o corpo do loop já trata as exceções, então isto só
         # deve aparecer em caso de erro inesperado fora dele.
-        print(f"[MAL Estúdios] 🚨 ERRO FATAL no estudios_loop: {error}")
-        traceback.print_exc()
+        erros.registrar(error, "LOOP PAROU: estudios_loop não roda mais até reiniciar o bot")
 
     # ──────────────────────────────────────────
     #  Ranking

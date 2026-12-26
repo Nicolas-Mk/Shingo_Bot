@@ -35,6 +35,7 @@ from cogs.utils.anime_utils import (
     MULT_MAR_DE_LAMA,
     POR_PAGINA,
     RELACOES_EXIGIDAS,
+    SQL_GRAFIAS_DA_CONTA,
     TABLE,
     AnimeUtils,
     _agora,
@@ -47,6 +48,7 @@ from cogs.utils.anime_utils import (
     _slot_extra,
     _status_do_snapshot,
 )
+from utils.erros import ErroServicoExterno
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 TIPO_MAL = "manga"                       # valor da coluna `tipo` em mal_snapshots para mangás
@@ -180,8 +182,8 @@ def _ids_lidos(username: str) -> tuple[list[int], int, str | None]:
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             f"SELECT item_id, snapshot, updated_at FROM {TABLE} "
-            "WHERE username = ? COLLATE NOCASE AND tipo = ?",
-            (username, TIPO_MAL),
+            f"WHERE username IN ({SQL_GRAFIAS_DA_CONTA}) AND tipo = ?",
+            (username, username, TIPO_MAL),
         ).fetchall()
     conn.close()
 
@@ -415,15 +417,15 @@ class MangaUtils(AnimeUtils):
                         await asyncio.sleep(1.5 * tentativa)
                         continue
                     if resp.status >= 400:
-                        raise RuntimeError(f"AniList HTTP {resp.status}")
+                        raise ErroServicoExterno(f"AniList HTTP {resp.status}")
                     body = await resp.json()
                     if "errors" in body:
-                        raise RuntimeError(body["errors"])
+                        raise ErroServicoExterno(body["errors"])
                     return body["data"]["Page"]
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 ultimo_erro = e
                 await asyncio.sleep(1.5 * tentativa)
-        raise RuntimeError(f"AniList indisponível: {ultimo_erro!r}")
+        raise ErroServicoExterno(f"AniList indisponível: {ultimo_erro!r}")
 
     @staticmethod
     def prequel_pendente(manga: dict, vistos: set[int]) -> bool:

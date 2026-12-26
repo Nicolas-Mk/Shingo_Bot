@@ -5,10 +5,12 @@ from discord.ext import commands
 from views.blackjack_view import BlackjackView, is_blackjack_natural, adicionar_flingers
 from views.jankenpon_view import (
     ESCOLHAS, TEMPO_RODADA, PartidaJankenpon, DesafioView,
-    obter_saldo, obter_saldos, adicionar_banco, embed_vitoria, embed_desafio, embed_partida, embed_final, embed_cancelada,
+    obter_saldo, obter_saldos, reembolsar_dupla, embed_vitoria, embed_desafio, embed_partida, embed_final, embed_cancelada,
 )
 import sqlite3
 import time
+from utils.banco import gravar_com_retentativa
+from utils.erros import erros
 
 # Quem vence quem: a chave vence o valor
 VENCE = {
@@ -52,23 +54,35 @@ class GamesCog(commands.Cog):
             await interaction.response.send_message("❌ Aposta inválida. Escolha um valor maior que zero.", ephemeral=True)
             return
 
-        # Verificação e débito na mesma transação — evita race condition
-        with sqlite3.connect("usuarios.db") as conn:
-            c = conn.cursor()
-            c.execute(
-                "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ? AND flingers >= ?",
-                (valor, user_id, guild_id, valor)
-            )
-            atualizado = c.rowcount
-            conn.commit()
-
-        if atualizado == 0:
+        # Pré-checagem só para responder no privado (o débito abaixo confere de novo)
+        if obter_saldo(user_id, guild_id) < valor:
             await interaction.response.send_message("❌ Você não tem flingers suficientes para essa aposta.", ephemeral=True)
             return
 
-        await interaction.response.defer()
-
+        # Marcado antes de qualquer espera: dois /blackjack juntos não abrem duas partidas
         self.ultimo_blackjack[key] = agora
+
+        try:
+            # Confirma a interação ANTES de debitar: se ela expirou, a aposta não some
+            await interaction.response.defer()
+
+            # Verificação e débito na mesma transação — evita race condition
+            with sqlite3.connect("usuarios.db") as conn:
+                c = conn.cursor()
+                c.execute(
+                    "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ? AND flingers >= ?",
+                    (valor, user_id, guild_id, valor)
+                )
+                atualizado = c.rowcount
+                conn.commit()
+        except Exception:
+            self.ultimo_blackjack.pop(key, None)
+            raise
+
+        if atualizado == 0:
+            self.ultimo_blackjack.pop(key, None)
+            await interaction.followup.send("❌ Você não tem flingers suficientes para essa aposta.", ephemeral=True)
+            return
 
         view = BlackjackView(interaction, aposta=valor, guild_id=guild_id)
 
@@ -90,10 +104,6 @@ class GamesCog(commands.Cog):
             else:
                 ganho     = 0
                 resultado = f"❌ Dealer tem blackjack natural! Você perdeu {valor} flingers."
-
-            if ganho > 0:
-                from views.blackjack_view import adicionar_flingers
-                adicionar_flingers(user_id, guild_id, ganho)
 
             embed = discord.Embed(title="🃏 Blackjack Finalizado")
             embed.add_field(
@@ -122,7 +132,18 @@ class GamesCog(commands.Cog):
                     )
                     conn.commit()
                 self.ultimo_blackjack.pop(key, None)
-                print(f"[Blackjack] Erro ao enviar mensagem (natural), flingers devolvidos para {interaction.user}: {e}")
+                erros.registrar(e, f"Erro ao enviar mensagem (natural), flingers devolvidos para {interaction.user}")
+                return
+
+            # Paga só depois de mostrar o resultado: se o envio falha, vale a devolução acima
+            # (antes o jogador recebia o prêmio E a aposta de volta)
+            if ganho > 0:
+                pago = await gravar_com_retentativa(
+                    f"Prêmio do blackjack natural ({ganho} flingers para {user_id})",
+                    adicionar_flingers, user_id, guild_id, ganho
+                )
+                if not pago:
+                    await interaction.followup.send("⚠️ Não consegui creditar o valor. Avise um admin.")
             return
 
         # Jogo normal — exibe mão inicial com botões
@@ -155,7 +176,7 @@ class GamesCog(commands.Cog):
                 )
                 conn.commit()
             self.ultimo_blackjack.pop(key, None)
-            print(f"[Blackjack] Erro ao enviar mensagem, flingers devolvidos para {interaction.user}: {e}")
+            erros.registrar(e, f"Erro ao enviar mensagem, flingers devolvidos para {interaction.user}")
 
     # ════════════════════════ PEDRA, PAPEL E TESOURA ════════════════════════
 
@@ -229,8 +250,10 @@ class GamesCog(commands.Cog):
             )
             view.message = await interaction.original_response()
         except Exception as e:
+            view.resolvido = True   # se a mensagem chegou a sair, os botões não valem mais
+            view.stop()
             self.liberar(guild_id, desafiante.id, oponente.id)
-            print(f"[Jankenpon] Erro ao enviar desafio: {e}")
+            erros.registrar(e, "Erro ao enviar desafio")
 
     async def iniciar_partida(self, interaction: discord.Interaction, desafio: DesafioView):
         """Chamado pela DesafioView quando o desafio é aceito e os flingers já foram debitados."""
@@ -249,9 +272,9 @@ class GamesCog(commands.Cog):
             partida.message = interaction.message
         except Exception as e:
             # Não conseguiu abrir a partida: devolve tudo
-            self._reembolsar(partida)
-            self.liberar(partida.guild_id, *[j.id for j in partida.jogadores])
-            print(f"[Jankenpon] Erro ao iniciar partida, flingers devolvidos: {e}")
+            partida.finalizada = True
+            erros.registrar(e, "Erro ao iniciar partida, devolvendo as apostas")
+            await self._reembolsar_e_liberar(partida)
             return
 
         self._agendar_timeout(partida)
@@ -291,13 +314,27 @@ class GamesCog(commands.Cog):
 
         partida.escolhas[user_id] = escolha
 
-        # Resposta privada: o oponente não vê a sua escolha
-        await interaction.response.send_message(
-            f"Você escolheu {ESCOLHAS[escolha]} **{escolha.capitalize()}**! Aguardando o oponente...",
-            ephemeral=True
-        )
+        # Decidido ANTES de qualquer await: só quem completou a rodada resolve. Conferir depois
+        # do envio deixava as duas jogadas simultâneas resolverem (e pagarem) a mesma partida.
+        rodada    = partida.rodada
+        completou = all(e is not None for e in partida.escolhas.values())
 
-        if all(e is not None for e in partida.escolhas.values()):
+        # Resposta privada: o oponente não vê a sua escolha
+        try:
+            await interaction.response.send_message(
+                f"Você escolheu {ESCOLHAS[escolha]} **{escolha.capitalize()}**! "
+                f"{'Rodada completa!' if completou else 'Aguardando o oponente...'}",
+                ephemeral=True
+            )
+        except discord.HTTPException as e:
+            # A escolha já está valendo: a rodada segue mesmo sem a confirmação
+            erros.registrar(e, "Erro ao confirmar a jogada do jankenpon")
+
+        # A partida pode ter acabado ou mudado de rodada enquanto a resposta era enviada
+        if partida.finalizada or partida.rodada != rodada:
+            return
+
+        if completou:
             await self._resolver_rodada(partida)
         else:
             self._agendar_timeout(partida)
@@ -331,8 +368,24 @@ class GamesCog(commands.Cog):
         if partida.timeout_task:
             partida.timeout_task.cancel()
 
-        adicionar_flingers(vencedor.id, partida.guild_id, partida.premio)
-        self.liberar(partida.guild_id, a.id, b.id)
+        try:
+            pago = await gravar_com_retentativa(
+                f"Prêmio do jankenpon ({partida.premio} flingers para {vencedor.id})",
+                adicionar_flingers, vencedor.id, partida.guild_id, partida.premio
+            )
+        finally:
+            self.liberar(partida.guild_id, a.id, b.id)
+
+        if not pago:
+            await self._editar_mensagem(partida, discord.Embed(
+                title="✊ Pedra, Papel e Tesoura",
+                description=(
+                    f"🏆 {vencedor.mention} venceu, mas não consegui creditar os "
+                    f"**{partida.premio} flingers**. Avise um admin."
+                ),
+                color=discord.Color.red()
+            ))
+            return
 
         await self._editar_mensagem(partida, embed_final(partida, vencedor, perdedor, ev, ep))
         await self._anunciar_vencedor(partida, vencedor, perdedor)
@@ -346,7 +399,7 @@ class GamesCog(commands.Cog):
         try:
             await partida.message.edit(embed=embed, view=None)
         except Exception as e:
-            print(f"[Jankenpon] Erro ao editar mensagem da partida: {e}")
+            erros.registrar(e, "Erro ao editar mensagem da partida")
 
     async def _anunciar_vencedor(self, partida: PartidaJankenpon, vencedor, perdedor):
         """Envia uma NOVA mensagem no canal destacando o ganhador (menciona ele)."""
@@ -356,20 +409,33 @@ class GamesCog(commands.Cog):
                 embed=embed_vitoria(partida, vencedor, perdedor)
             )
         except Exception as e:
-            print(f"[Jankenpon] Erro ao anunciar vencedor: {e}")
+            erros.registrar(e, "Erro ao anunciar vencedor")
 
     def _reembolsar(self, partida: PartidaJankenpon):
         """Devolve as apostas: o desafiado recupera no banco a parte que saiu de lá."""
         desafiante, desafiado = partida.jogadores
-        adicionar_flingers(desafiante.id, partida.guild_id, partida.valor)
-        adicionar_flingers(desafiado.id, partida.guild_id, partida.valor - partida.do_banco)
-        adicionar_banco(desafiado.id, partida.guild_id, partida.do_banco)
+        reembolsar_dupla(
+            desafiante.id, desafiado.id, partida.guild_id, partida.valor, partida.do_banco
+        )
+
+    async def _reembolsar_e_liberar(self, partida: PartidaJankenpon) -> bool:
+        """Devolve as apostas e solta os jogadores, mesmo que a devolução falhe."""
+        ids = [j.id for j in partida.jogadores]
+        try:
+            return await gravar_com_retentativa(
+                f"Devolução do jankenpon ({partida.valor} flingers para cada um de {ids})",
+                self._reembolsar, partida
+            )
+        finally:
+            self.liberar(partida.guild_id, *ids)
 
     def _agendar_timeout(self, partida: PartidaJankenpon):
         """(Re)inicia o relógio de inatividade da rodada."""
         if partida.timeout_task:
             partida.timeout_task.cancel()
-        partida.timeout_task = asyncio.create_task(self._timeout_partida(partida))
+        partida.timeout_task = erros.vigiar(
+            asyncio.create_task(self._timeout_partida(partida)), "timeout da partida de jankenpon"
+        )
 
     async def _timeout_partida(self, partida: PartidaJankenpon):
         try:
@@ -381,9 +447,13 @@ class GamesCog(commands.Cog):
             return
 
         partida.finalizada = True
-        self._reembolsar(partida)
-        self.liberar(partida.guild_id, *[j.id for j in partida.jogadores])
-        await self._editar_mensagem(partida, embed_cancelada(partida))
+        embed = embed_cancelada(partida)
+        if not await self._reembolsar_e_liberar(partida):
+            embed.description = (
+                "⏰ A partida foi cancelada por inatividade, mas não consegui devolver os "
+                f"**{partida.valor} flingers** de cada um. Avise um admin."
+            )
+        await self._editar_mensagem(partida, embed)
 
     async def cog_unload(self):
         # Se o cog for recarregado/desligado no meio de partidas, devolve as apostas
@@ -395,7 +465,10 @@ class GamesCog(commands.Cog):
             partida.finalizada = True
             if partida.timeout_task:
                 partida.timeout_task.cancel()
-            self._reembolsar(partida)
+            try:
+                self._reembolsar(partida)
+            except Exception as e:
+                erros.registrar(e, "Erro ao devolver apostas ao descarregar o cog")
         self.partidas.clear()
         self.ocupados.clear()
 

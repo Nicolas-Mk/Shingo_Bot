@@ -30,6 +30,7 @@ from cogs.utils.anime_utils import (
     _mal_do_discord,
     _usuario_registrado,
 )
+from utils.erros import erros
 
 CONVITE_TIMEOUT = 300  # segundos para o convidado responder
 
@@ -265,7 +266,7 @@ class ConviteDuoView(discord.ui.View):
         try:
             erro = await self.ao_aceitar(interaction)
         except Exception as e:
-            print(f"[Duo] Erro ao aceitar convite: {e!r}")
+            erros.registrar(e, "Erro ao aceitar convite")
             erro = "Algo deu errado ao formar o duo."
         self.stop()
         if erro:

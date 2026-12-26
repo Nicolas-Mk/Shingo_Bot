@@ -1,23 +1,26 @@
 """
 Modificadores de sorteio (anime e mangá), por servidor:
 
-  - SEMANAL: toda segunda-feira (00:00, horário de Brasília) mudam um gênero e um tema.
-      * Gênero: títulos com esse gênero valem MULT_GENERO_SEMANA "bilhetes" (3x o peso).
-      * Tema: qualquer tag do AniList (Isekai, School, Baseball, Gambling...). Títulos com a
-        tag (relevância >= RANK_MIN_TEMA) valem MULT_TEMA_SEMANA bilhetes (2x o peso).
+  - SEMANAL: toda segunda-feira (00:00, horário de Brasília) mudam um gênero, TEMAS_GERAIS_POR_SEMANA temas gerais e
+    TEMAS_ESPECIFICOS_POR_SEMANA específicos.
+      * Gênero: títulos com esse gênero têm o peso multiplicado por MULT_GENERO_SEMANA.
+      * Temas: tags do AniList (Isekai, School, Baseball, Gambling...). Títulos com pelo menos
+        uma delas (relevância >= RANK_MIN_TEMA) têm o peso multiplicado por MULT_TEMA_SEMANA,
+        uma vez só: ter dois temas da semana não dobra o bônus. Os gerais saem de
+        TEMAS_GERAIS (tags com muitos títulos); os específicos, de todas as outras.
   - SAZONAL: uma década escolhida pela staff (/config_decada_sazonal). Títulos que estrearam
-    nessa década valem MULT_DECADA_SAZONAL bilhetes (2x o peso dos demais).
+    nessa década têm o peso multiplicado por MULT_DECADA_SAZONAL.
 
-Os três se multiplicam se o título cumprir todos (3 x 2 x 2 = 12x). Também se multiplicam com o
+Os três se multiplicam se o título cumprir todos. Também se multiplicam com o
 peso do "plan to watch" que já existe. Os modificadores NÃO mexem na recompensa.
 
-Gênero e tema da semana não são guardados no banco: saem de um embaralhamento determinístico
-por (servidor, ciclo), então cada um aparece uma vez por ciclo, sem repetir na sequência, e a
-ordem é diferente em cada servidor. A década sazonal fica na tabela modificadores_sazonais
+Gênero e temas da semana não são guardados no banco: saem de um embaralhamento determinístico
+por (servidor, ciclo), então a ordem é diferente em cada servidor. Cada gênero aparece uma vez por
+ciclo; cada tema, tantas vezes quantos saem por semana, bem espaçadas dentro do ciclo. A década sazonal fica na tabela modificadores_sazonais
 (migration V014).
 
 A lista de temas vem da API do AniList (MediaTagCollection), é guardada em um JSON ao lado do
-banco e renovada a cada TTL_TAGS_DIAS dias. Se renovar e a lista mudar, o tema da semana pode
+banco e renovada a cada TTL_TAGS_DIAS dias. Se renovar e a lista mudar, os temas da semana podem
 trocar uma vez no meio da semana (o ciclo depende do tamanho da lista).
 """
 import asyncio
@@ -32,11 +35,15 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from cogs.utils.anime_utils import DB_PATH, _agora
+from utils.erros import erros
 
 # ----------------------------- CONFIGURAÇÃO -----------------------------
 MULT_GENERO_SEMANA = 2.5
 MULT_TEMA_SEMANA = 2.5
 MULT_DECADA_SAZONAL = 1.5
+
+TEMAS_GERAIS_POR_SEMANA = 2        # tags com muitos títulos (lista TEMAS_GERAIS)
+TEMAS_ESPECIFICOS_POR_SEMANA = 3   # as demais, que podem ter bem poucos
 
 RANK_MIN_TEMA = 60        # relevância mínima (0-100) da tag no título para valer como tema
 
@@ -53,7 +60,20 @@ EXCLUIR_TAGS_SPOILER = True      # tags marcadas como spoiler geral também não
 # Dica: tags muito comuns ("Male Protagonist") deixam o bônus sem graça, já que quase todo
 # título ganha; se isso incomodar, exclua a categoria aqui.
 CATEGORIAS_EXCLUIDAS: set[str] = set()
-TAGS_EXCLUIDAS: set[str] = set()  # nomes de tags específicas para nunca sortear
+# Nomes de tags para nunca sortear. Estas valem para quase todo título: o bônus não faria diferença.
+TAGS_EXCLUIDAS: set[str] = {"Male Protagonist", "Heterosexual", "Primarily Teen Cast",
+                            "Primarily Female Cast", "Primarily Male Cast"}
+
+# Tags com 250 animes ou mais no AniList (relevância >= RANK_MIN_TEMA), medidas em dezembro de 2026.
+# Pode editar à vontade, com o nome do AniList; o que não estiver aqui conta como específico.
+TEMAS_GERAIS = {
+    "Aliens", "Coming of Age", "Crime", "Cute Girls Doing Cute Things", "Demons", "Ensemble Cast",
+    "Episodic", "Family Life", "Female Harem", "Female Protagonist", "Gods", "Guns", "Historical",
+    "Idol", "Isekai", "Kemonomimi", "Love Triangle", "Magic", "Martial Arts", "Military",
+    "Mythology", "Parody", "Primarily Adult Cast", "Real Robot", "Robots", "Rural", "School",
+    "Seinen", "Shoujo", "Shounen", "Slapstick", "Space", "Super Power", "Swordplay", "Tsundere",
+    "Urban Fantasy", "War", "Work", "Youkai",
+}
 
 # Tradução opcional para o aviso do embed. O que não estiver aqui aparece com o nome do AniList.
 ROTULO_TEMA_PT = {
@@ -83,6 +103,23 @@ ROTULO_TEMA_PT = {
     "Philosophy": "Filosofia",
     "Anti-Hero": "Anti-herói",
     "Blackmail": "Chantagem",
+    "Coming of Age": "Amadurecimento",
+    "Cute Girls Doing Cute Things": "Garotas fofas",
+    "Ensemble Cast": "Vários protagonistas",
+    "Episodic": "Episódico",
+    "Family Life": "Vida em família",
+    "Female Harem": "Harém",
+    "Female Protagonist": "Protagonista feminina",
+    "Guns": "Armas de fogo",
+    "Love Triangle": "Triângulo amoroso",
+    "Parody": "Paródia",
+    "Primarily Adult Cast": "Elenco adulto",
+    "Real Robot": "Mecha realista",
+    "Slapstick": "Comédia pastelão",
+    "Swordplay": "Luta de espadas",
+    "Urban Fantasy": "Fantasia urbana",
+    "War": "Guerra",
+    "Work": "Trabalho",
 }
 
 
@@ -160,7 +197,7 @@ def _tags_brutas() -> list[dict]:
         tmp.replace(ARQ_TAGS)
         return tags
     except Exception as e:
-        print(f"[Modificadores] Não consegui baixar as tags do AniList: {e}")
+        erros.registrar(e, "Não consegui baixar as tags do AniList")
         return antigo.get("tags", []) if antigo else []   # cache vencido ainda serve
 
 
@@ -205,26 +242,35 @@ def _indice_semana() -> int:
     return (hoje - EPOCA).days // 7
 
 
-def _escolha_da_semana(valores: list[str], semente: str) -> str:
-    """Item da semana: embaralha a lista por (semente, ciclo) e pega a posição da semana."""
+def _escolhas_da_semana(valores: list[str], semente: str, quantos: int = 1) -> list[str]:
+    """
+    Itens da semana, sem repetição: embaralha a lista por (semente, ciclo) e pega a posição da
+    semana e outras igualmente espaçadas. O primeiro não depende de `quantos`.
+    """
+    quantos = min(quantos, len(valores))
+    if not quantos:
+        return []
     ciclo, pos = divmod(_indice_semana(), len(valores))
     ordem = sorted(valores)
     random.Random(f"{semente}:{ciclo}").shuffle(ordem)
-    return ordem[pos]
+    return [ordem[(pos + k * len(ordem) // quantos) % len(ordem)] for k in range(quantos)]
 
 
 def genero_da_semana(guild_id: int) -> str:
     """Valor AniList do gênero da semana neste servidor (ex.: "Action")."""
-    return _escolha_da_semana(list(GENEROS.values()), str(guild_id))
+    return _escolhas_da_semana(list(GENEROS.values()), str(guild_id))[0]
 
 
-def tema_da_semana(guild_id: int) -> str | None:
-    """Nome da tag de tema da semana neste servidor (ex.: "Isekai"). None se a lista de
+def temas_da_semana(guild_id: int) -> tuple[str, ...]:
+    """Nomes das tags de tema da semana neste servidor, os gerais primeiro. Vazio se a lista de
     tags não estiver disponível. Bloqueante."""
     temas = temas_disponiveis()
     if not temas:
-        return None
-    return _escolha_da_semana(temas, f"tema:{guild_id}")
+        return ()
+    gerais = [t for t in temas if t in TEMAS_GERAIS]
+    especificos = [t for t in temas if t not in TEMAS_GERAIS]
+    return tuple(_escolhas_da_semana(gerais, f"tema_geral:{guild_id}", TEMAS_GERAIS_POR_SEMANA)
+                 + _escolhas_da_semana(especificos, f"tema:{guild_id}", TEMAS_ESPECIFICOS_POR_SEMANA))
 
 
 def inicio_proxima_semana() -> datetime:
@@ -268,18 +314,15 @@ class Modificadores:
     """Modificadores ativos num sorteio. Passe para util.sortear(..., mods=mods)."""
     genero: str | None = None   # valor AniList, ex.: "Action"
     decada: str | None = None   # chave de DECADAS
-    tema: str | None = None     # nome da tag AniList, ex.: "Isekai"
+    temas: tuple[str, ...] = ()  # nomes das tags AniList, ex.: ("Isekai", "School")
 
     def _genero_bate(self, midia: dict) -> bool:
         return bool(self.genero) and self.genero in (midia.get("genres") or [])
 
-    def _tema_bate(self, midia: dict) -> bool:
-        if not self.tema:
-            return False
-        return any(
-            t.get("name") == self.tema and (t.get("rank") or 0) >= RANK_MIN_TEMA
-            for t in (midia.get("tags") or [])
-        )
+    def _temas_que_batem(self, midia: dict) -> list[str]:
+        do_titulo = {t.get("name") for t in (midia.get("tags") or [])
+                     if (t.get("rank") or 0) >= RANK_MIN_TEMA}
+        return [tema for tema in self.temas if tema in do_titulo]
 
     def _decada_bate(self, midia: dict) -> bool:
         if not self.decada:
@@ -296,7 +339,7 @@ class Modificadores:
         p = 1.0
         if self._genero_bate(midia):
             p *= MULT_GENERO_SEMANA
-        if self._tema_bate(midia):
+        if self._temas_que_batem(midia):   # uma vez só, mesmo com mais de um tema
             p *= MULT_TEMA_SEMANA
         if self._decada_bate(midia):
             p *= MULT_DECADA_SAZONAL
@@ -308,8 +351,9 @@ class Modificadores:
         if self._genero_bate(midia):
             linhas.append(f"🎯 Gênero da semana ({ROTULO_GENERO.get(self.genero, self.genero)}): "
                           f"×{MULT_GENERO_SEMANA:g} de chance")
-        if self._tema_bate(midia):
-            linhas.append(f"🧩 Tema da semana ({rotulo_tema(self.tema)}): "
+        temas = self._temas_que_batem(midia)
+        if temas:
+            linhas.append(f"🧩 Tema da semana ({', '.join(map(rotulo_tema, temas))}): "
                           f"×{MULT_TEMA_SEMANA:g} de chance")
         if self._decada_bate(midia):
             linhas.append(f"🍂 Década sazonal ({DECADAS[self.decada][0]}): "
@@ -322,7 +366,7 @@ def obter_modificadores(guild_id: int) -> Modificadores:
     return Modificadores(
         genero=genero_da_semana(guild_id),
         decada=decada_sazonal(guild_id),
-        tema=tema_da_semana(guild_id),
+        temas=temas_da_semana(guild_id),
     )
 
 

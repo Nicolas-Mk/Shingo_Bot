@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import os
 import asyncio
-import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from io import BytesIO
@@ -38,6 +37,7 @@ from cogs.mal_visual import (
     _fonte, _quebrar_texto, _mascara_arredondada,
     _abrir_imagem, _placeholder_avatar, _finalizar_canvas,
 )
+from utils.erros import erros
 
 
 def _arquivo_png(png_bytes: bytes, filename: str) -> discord.File:
@@ -141,8 +141,7 @@ class EasterEggManager:
                     continue
                 dados = egg.detectar(tipo, item_id, ant, atu, completou_agora)
             except Exception as e:
-                print(f"[EasterEggManager] ❌ Erro ao rodar detecção de '{egg.nome}' em {tipo}/{item_id} ({username}): {e}")
-                traceback.print_exc()
+                erros.registrar(e, f"Erro ao rodar detecção de '{egg.nome}' em {tipo}/{item_id} ({username})")
                 continue
             if dados is not None:
                 print(f"[EasterEggManager] 🎉 Easter egg '{egg.nome}' disparado para '{username}' em {tipo}/{item_id}: {dados}")
@@ -154,16 +153,14 @@ class EasterEggManager:
         try:
             arquivos = await evento.egg.gerar_arquivos(evento.usuario, evento.dados)
         except Exception as e:
-            print(f"[EasterEggManager] ❌ Erro ao gerar arquivos do easter egg '{evento.egg.nome}' de '{evento.usuario}': {e}")
-            traceback.print_exc()
+            erros.registrar(e, f"Erro ao gerar arquivos do easter egg '{evento.egg.nome}' de '{evento.usuario}'")
             return
 
         for arquivo in arquivos:
             try:
                 await canal.send(file=arquivo)
             except Exception as e:
-                print(f"[EasterEggManager] ❌ Erro ao enviar arquivo do easter egg '{evento.egg.nome}' de '{evento.usuario}' no canal #{canal}: {e}")
-                traceback.print_exc()
+                erros.registrar(e, f"Erro ao enviar arquivo do easter egg '{evento.egg.nome}' de '{evento.usuario}' no canal #{canal}")
             await asyncio.sleep(0.3)
 
 
@@ -284,7 +281,7 @@ class ShingoEasterEgg(EasterEgg):
                     with open(caminho, "rb") as f:
                         self._img_cache[chave] = f.read()
                 except Exception as e:
-                    print(f"[EasterEgg:{self.nome}] ⚠️  Não foi possível carregar '{caminho}': {e}")
+                    erros.registrar(e, f"[EasterEgg:{self.nome}] ⚠️  Não foi possível carregar '{caminho}'")
                     self._img_cache[chave] = None
             else:
                 print(f"[EasterEgg:{self.nome}] ⚠️  Imagem '{caminho}' não encontrada.")
@@ -385,8 +382,8 @@ class ShingoEasterEgg(EasterEgg):
         img_bytes = self._carregar_imagem(chave)
         texto = texto_modelo.format(nota=nota)
 
-        png_texto = self._gerar_imagem_texto(usuario, nota, titulo, texto)
-        png_arte  = self._gerar_imagem_arte(img_bytes)
+        png_texto = await asyncio.to_thread(self._gerar_imagem_texto, usuario, nota, titulo, texto)
+        png_arte  = await asyncio.to_thread(self._gerar_imagem_arte, img_bytes)
 
         return [
             _arquivo_png(png_texto, f"shingo_texto_{usuario}.png"),

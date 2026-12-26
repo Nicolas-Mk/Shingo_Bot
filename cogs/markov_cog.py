@@ -31,6 +31,7 @@ from discord.ext import commands
 from discord import app_commands
 
 from cogs.config_cog import modulo_ativo
+from utils.erros import erros
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -294,7 +295,7 @@ class MarkovCog(commands.Cog):
             modelo.treinar_lote(textos)
             print(f"[Markov] Guild {guild_id}: {len(textos)} mensagens carregadas.")
         except Exception as e:
-            print(f"[Markov] Erro ao carregar historico: {e}")
+            erros.registrar(e, "Erro ao carregar historico")
 
     def _salvar(self, message: discord.Message):
         texto = message.content.strip()
@@ -308,7 +309,7 @@ class MarkovCog(commands.Cog):
                 )
                 conn.commit()
         except Exception as e:
-            print(f"[Markov] Erro ao salvar mensagem: {e}")
+            erros.registrar(e, "Erro ao salvar mensagem")
 
     # ── listener ─────────────────────────────────────────────────
 
@@ -427,8 +428,8 @@ class MarkovCog(commands.Cog):
                         (msg.author.id, texto, str(canal), msg.created_at.strftime("%Y-%m-%d %H:%M:%S"), interaction.guild_id),
                     )
                     conn.commit()
-            except Exception:
-                pass
+            except Exception as e:
+                erros.registrar(e, "ao salvar uma mensagem do treino")
             contagem += 1
 
         await interaction.followup.send(

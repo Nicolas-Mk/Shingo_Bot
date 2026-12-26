@@ -3,30 +3,21 @@ import discord
 from discord.ui import View, Button
 from discord import Interaction
 from utils.baralho import criar_baralho
+from utils.banco import gravar_com_retentativa
+from utils.erros import erros
 
 
 def adicionar_flingers(usuario_id: int, guild_id: int, quantidade: int):
+    # Soma direto no UPDATE: ler e gravar separado perderia outro crédito simultâneo
     conn = sqlite3.connect('usuarios.db')
-    c    = conn.cursor()
-
-    c.execute(
-        "SELECT flingers FROM usuarios WHERE id = ? AND guild_id = ?",
-        (usuario_id, guild_id)
-    )
-
-    row = c.fetchone()
-
-    if row:
-        novo_flingers = (row[0] or 0) + quantidade
-
-        c.execute(
-            "UPDATE usuarios SET flingers = ? WHERE id = ? AND guild_id = ?",
-            (novo_flingers, usuario_id, guild_id)
+    try:
+        conn.execute(
+            "UPDATE usuarios SET flingers = COALESCE(flingers, 0) + ? WHERE id = ? AND guild_id = ?",
+            (quantidade, usuario_id, guild_id)
         )
-
         conn.commit()
-
-    conn.close()
+    finally:
+        conn.close()
 
 
 def is_blackjack_natural(hand: list[str]) -> bool:
@@ -154,14 +145,31 @@ class BlackjackView(View):
             )
 
         except Exception as e:
-            print(f"[Blackjack Timeout] Erro ao finalizar partida: {e}")
+            erros.registrar(e, "Erro ao finalizar partida")
 
     async def atualizar_mensagem(self, interaction: Interaction):
+
+        # Lido ANTES de qualquer await: um Stand durante a espera de um Hit não pode fazer
+        # as duas jogadas entrarem no encerramento (e pagarem duas vezes)
+        encerrou = self.finished
+
+        if encerrou:
+            self.stop()
+
+        # Sem a confirmação ainda dá para pagar e editar a mensagem, então o jogo segue
+        try:
+            await interaction.response.defer()
+        except discord.HTTPException as e:
+            erros.registrar(e, "Erro ao confirmar a jogada do blackjack")
+
+        # Outra jogada encerrou a partida nesse meio tempo: ela é quem mostra o resultado
+        if self.finished and not encerrou:
+            return
 
         player_total = self.calcular_pontuacao(self.player_hand)
         dealer_total = self.calcular_pontuacao(self.dealer_hand)
 
-        if self.finished:
+        if encerrou:
 
             ganho = 0
 
@@ -248,11 +256,16 @@ class BlackjackView(View):
                 )
 
             if ganho > 0:
-                adicionar_flingers(
+                pago = await gravar_com_retentativa(
+                    f"Prêmio do blackjack ({ganho} flingers para {self.interaction.user.id})",
+                    adicionar_flingers,
                     self.interaction.user.id,
                     self.guild_id,
                     ganho
                 )
+
+                if not pago:
+                    resultado += "\n⚠️ Não consegui creditar o valor. Avise um admin."
 
             embed = discord.Embed(
                 title="🃏 Blackjack Finalizado"
@@ -282,8 +295,6 @@ class BlackjackView(View):
 
             for item in self.children:
                 item.disabled = True
-
-            await interaction.response.defer()
 
             await interaction.message.edit(
                 embed=embed,
@@ -316,8 +327,6 @@ class BlackjackView(View):
                 text="⏳ Você tem 3 minutos para jogar."
             )
 
-            await interaction.response.defer()
-
             await interaction.message.edit(
                 embed=embed,
                 view=self
@@ -340,6 +349,11 @@ class BlackjackView(View):
                 ephemeral=True
             )
 
+            return
+
+        # Partida já encerrada (clique duplo ou edição que falhou): não paga de novo
+        if self.finished:
+            await interaction.response.defer()
             return
 
         self.player_hand.append(self.draw_card())
@@ -370,6 +384,11 @@ class BlackjackView(View):
                 ephemeral=True
             )
 
+            return
+
+        # Partida já encerrada (clique duplo ou edição que falhou): não paga de novo
+        if self.finished:
+            await interaction.response.defer()
             return
 
         self.finished = True

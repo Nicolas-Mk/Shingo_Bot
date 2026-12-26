@@ -1,6 +1,6 @@
-import math
 import sqlite3
 import time
+from contextlib import closing
 
 import discord
 from discord import app_commands
@@ -8,10 +8,17 @@ from discord.ext import commands
 
 from database.db_manager import UserManager
 from cogs.config_cog import modulo_ativo
+from utils.niveis import somar_xp
 from utils.ui_v2 import criar_aviso, formatar_nome, separador
 from utils.ranking_view import RankingView
 
 DB_PATH = "usuarios.db"
+
+# O Discord aceita no máximo 4000 caracteres somando todos os textos de uma mensagem V2.
+DESCRICAO_MAX = 1000
+
+XP_POR_MENSAGEM = 5
+COOLDOWN_XP     = 300   # segundos
 
 
 # ──────────────────────────────────────────────────────────────
@@ -77,68 +84,24 @@ class UserProfileCog(commands.Cog):
             view=view, allowed_mentions=discord.AllowedMentions.none()
         )
 
-    def calcular_xp_necessario(self, nivel):
-        base = 50
-        xp_total = base
-        for i in range(1, nivel):
-            mult = 0.10 + ((i - 1) // 10) * 0.05
-            xp_total += xp_total * mult
-        return int(xp_total)
-
     def dar_xp(self, usuario_id, guild_id, nome, discriminator):
-        with sqlite3.connect(DB_PATH) as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT xp, nivel, ultimo_xp FROM usuarios WHERE id = ? AND guild_id = ?",
+        """XP por mensagem, uma vez a cada COOLDOWN_XP. Retorna (subiu, nível atual)."""
+        agora = time.time()
+        with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+            row = conn.execute(
+                "SELECT ultimo_xp, nivel FROM usuarios WHERE id = ? AND guild_id = ?",
                 (usuario_id, guild_id),
+            ).fetchone()
+            if row and agora - row[0] < COOLDOWN_XP:
+                return False, row[1]
+
+            conn.execute("BEGIN IMMEDIATE")
+            niveis = somar_xp(conn, usuario_id, guild_id, nome, discriminator, XP_POR_MENSAGEM)
+            conn.execute(
+                "UPDATE usuarios SET ultimo_xp = ? WHERE id = ? AND guild_id = ?",
+                (agora, usuario_id, guild_id),
             )
-            row = c.fetchone()
-            agora = time.time()
-
-            if row:
-                xp, nivel, ultimo_xp = row
-                if agora - ultimo_xp >= 300:
-                    xp += 5
-                    xp_necessario = self.calcular_xp_necessario(nivel)
-                    upou = False
-                    while xp >= xp_necessario:
-                        xp -= xp_necessario
-                        nivel += 1
-                        xp_necessario = self.calcular_xp_necessario(nivel)
-                        upou = True
-
-                    if upou:
-                        c.execute(
-                            "UPDATE usuarios SET flingers = flingers + 50 WHERE id = ? AND guild_id = ?",
-                            (usuario_id, guild_id),
-                        )
-
-                    c.execute(
-                        "UPDATE usuarios SET xp = ?, nivel = ?, ultimo_xp = ? WHERE id = ? AND guild_id = ?",
-                        (xp, nivel, agora, usuario_id, guild_id),
-                    )
-                    conn.commit()
-                    return upou, nivel
-                else:
-                    return False, nivel
-            else:
-                # Usuário ainda não registrado neste servidor — cria o registro automaticamente
-                c.execute(
-                    """
-                    INSERT INTO usuarios (id, guild_id, nome, discriminator, data_registro, descricao, xp, nivel, ultimo_xp)
-                    VALUES (?, ?, ?, ?, ?, '', 5, 1, ?)
-                    """,
-                    (
-                        usuario_id,
-                        guild_id,
-                        nome,
-                        discriminator,
-                        discord.utils.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                        agora,
-                    ),
-                )
-                conn.commit()
-                return False, 1
+        return bool(niveis), niveis[-1] if niveis else (row[1] if row else 1)
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -191,6 +154,10 @@ class UserProfileCog(commands.Cog):
         nome, discriminator, data_registro, descricao, xp, nivel, flingers, banco = dados
         total = flingers + banco
 
+        # descrições salvas antes do limite existir podem ser longas demais para exibir
+        if descricao and len(descricao) > DESCRICAO_MAX:
+            descricao = descricao[:DESCRICAO_MAX - 1] + "…"
+
         container = discord.ui.Container(accent_colour=discord.Colour.blue())
 
         container.add_item(
@@ -223,8 +190,12 @@ class UserProfileCog(commands.Cog):
         await interaction.response.send_message(view=view)
 
     @app_commands.command(name="editarperfil", description="Edite a descrição do seu perfil")
-    @app_commands.describe(descricao="Sua nova descrição")
-    async def editarperfil(self, interaction: discord.Interaction, descricao: str):
+    @app_commands.describe(descricao=f"Sua nova descrição (até {DESCRICAO_MAX} caracteres)")
+    async def editarperfil(
+        self,
+        interaction: discord.Interaction,
+        descricao: app_commands.Range[str, 1, DESCRICAO_MAX],
+    ):
         with sqlite3.connect(DB_PATH) as conn:
             c = conn.cursor()
             c.execute(

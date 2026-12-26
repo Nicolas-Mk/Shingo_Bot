@@ -2,6 +2,7 @@ import sqlite3
 import discord
 from discord.ui import View, Button
 from discord import Interaction
+from utils.erros import erros
 
 ESCOLHAS = {
     "pedra":   "🪨",
@@ -36,16 +37,22 @@ def obter_saldos(usuario_id: int, guild_id: int):
     return (row[0], row[1]) if row else (0, 0)
 
 
-def adicionar_banco(usuario_id: int, guild_id: int, quantidade: int):
-    if quantidade <= 0:
-        return
-    with sqlite3.connect("usuarios.db") as conn:
+def reembolsar_dupla(desafiante_id: int, desafiado_id: int, guild_id: int, valor: int, do_banco: int):
+    """Desfaz o debitar_dupla em uma transação só: ou os dois recebem de volta, ou nenhum."""
+    conn = sqlite3.connect("usuarios.db")
+    try:
         conn.execute(
-            f"UPDATE usuarios SET {COLUNA_BANCO} = COALESCE({COLUNA_BANCO}, 0) + ? "
-            "WHERE id = ? AND guild_id = ?",
-            (quantidade, usuario_id, guild_id)
+            "UPDATE usuarios SET flingers = COALESCE(flingers, 0) + ? WHERE id = ? AND guild_id = ?",
+            (valor, desafiante_id, guild_id)
+        )
+        conn.execute(
+            "UPDATE usuarios SET flingers = COALESCE(flingers, 0) + ?, "
+            f"{COLUNA_BANCO} = COALESCE({COLUNA_BANCO}, 0) + ? WHERE id = ? AND guild_id = ?",
+            (valor - do_banco, do_banco, desafiado_id, guild_id)
         )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def debitar_dupla(desafiante_id: int, desafiado_id: int, guild_id: int, valor: int):
@@ -272,7 +279,7 @@ class DesafioView(View):
                 view=None
             )
         except Exception as e:
-            print(f"[Jankenpon] Erro ao expirar desafio: {e}")
+            erros.registrar(e, "Erro ao expirar desafio")
 
     @discord.ui.button(label="Aceitar", style=discord.ButtonStyle.success, emoji="✅")
     async def aceitar(self, interaction: Interaction, button: Button):
@@ -288,9 +295,14 @@ class DesafioView(View):
         self.stop()
 
         # Debita os dois ao mesmo tempo (tudo ou nada)
-        sem_saldo, self.do_banco = debitar_dupla(
-            self.desafiante.id, self.desafiado.id, self.guild_id, self.valor
-        )
+        try:
+            sem_saldo, self.do_banco = debitar_dupla(
+                self.desafiante.id, self.desafiado.id, self.guild_id, self.valor
+            )
+        except Exception:
+            # nada foi debitado: solta os dois para poderem jogar de novo
+            self.cog.liberar(self.guild_id, self.desafiante.id, self.desafiado.id)
+            raise
 
         if sem_saldo is not None:
             self.cog.liberar(self.guild_id, self.desafiante.id, self.desafiado.id)

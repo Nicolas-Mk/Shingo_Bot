@@ -207,17 +207,6 @@ class MuralCog(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @mural.error
-    async def mural_error(
-        self, interaction: discord.Interaction, error: app_commands.AppCommandError
-    ):
-        if isinstance(error, app_commands.CommandOnCooldown):
-            await interaction.response.send_message(
-                f"⏳ Aguarde {error.retry_after:.0f}s para usar de novo.", ephemeral=True
-            )
-        else:
-            raise error
-
     # ---- /minhas_quests ----
     @app_commands.command(
         name="minhas_quests",

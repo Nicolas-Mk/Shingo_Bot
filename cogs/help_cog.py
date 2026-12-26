@@ -76,9 +76,9 @@ HELP_CATEGORIAS: dict[str, dict] = {
         "titulo": "Perfil & Nível",
         "resumo": "Registro, perfil e ranking de nível/XP.",
         "nota": (
-            "XP de nível é ganho automaticamente ficando desmutado em "
-            "calls de voz (a cada 15min válidos). O bot avisa no chat "
-            "quando alguém sobe de nível."
+            "XP de nível é ganho conversando no chat (a cada 5min) e "
+            "ficando desmutado em calls de voz (a cada 15min válidos). "
+            "Cada nível novo paga flingers: quanto mais alto, mais paga."
         ),
         "comandos": ["registrar", "perfil", "editarperfil", "topnivel"],
     },
@@ -101,7 +101,8 @@ HELP_CATEGORIAS: dict[str, dict] = {
             "na API do MAL, para alimentar o ranking de estúdios.\n\n"
             "Ao entrar, a conta do MAL/AniList fica **vinculada ao seu Discord**. "
             "Se você estiver cadastrando a conta de outra pessoa, mencione-a no "
-            "campo `usuario`; se deixar vazio, a conta é sua."
+            "campo `usuario`; se deixar vazio, a conta é sua. "
+            "O limite é de **uma conta por pessoa** em cada servidor."
         ),
         "comandos": [
             "mal_entrar", "mal_sair", "mal_lista", "mal_avatar",
@@ -109,7 +110,7 @@ HELP_CATEGORIAS: dict[str, dict] = {
             "mal_estudios",
             "mal_mensal", "resumo_mes",
             "mal_filtros", "mal_filtro_toggle", "mal_relatorio",
-            "mal_forcar_favoritos", "mal_estudios_sync",
+            "mal_estudios_sync", "mal_vincular", "mal_corrigir",
             "mal_status", "mal_mensal_forcar", "mal_mensal_status",
         ],
     },
@@ -133,14 +134,44 @@ HELP_CATEGORIAS: dict[str, dict] = {
             "Tracker (`/config_canal`): qualquer pessoa pode aceitar, e quem clicar "
             "primeiro leva. Aceitar um pedido da guilda não inicia o cooldown. O aviso de "
             "quest concluída também sai nesse canal.\n"
-            "• Use `/quest_lista` para ver as suas quests e `/quest_mural` para ver as "
+            "• **Duo:** nas quests e nos pedidos de anime, o botão Duo convida alguém para "
+            "assistir junto. Se a pessoa aceitar, cada um recebe a própria recompensa.\n"
+            "• **Modificadores:** toda segunda-feira mudam o gênero e os temas da semana, que "
+            "têm mais chance de sair nos sorteios de quests e pedidos. A década sazonal é "
+            "escolhida pela staff. Veja os atuais em `/modificadores`.\n"
+            "• Use `/minhas_quests` para ver as suas quests e `/mural` para ver as "
             "quests ativas de todo o servidor."
         ),
         "comandos": [
             "quest_anime", "quest_manga",
             "anime_abandonar", "manga_abandonar",
-            "quest_lista", "quest_mural",
-            "anime_pedido_agora", "manga_pedido_agora",
+            "minhas_quests", "mural", "modificadores",
+            "anime_pedido_agora", "manga_pedido_agora", "config_decada_sazonal",
+        ],
+    },
+    "raids": {
+        "emoji": "⚔️",
+        "titulo": "Raids do Mês",
+        "resumo": "O servidor vota em um anime e um mangá para todos consumirem juntos.",
+        "nota": (
+            "Todo mês há uma raid de anime e uma de mangá, independentes. A votação sai todo "
+            "dia no canal do MAL Tracker (`/config_canal`).\n\n"
+            "• **Votação:** escolha um título no menu da mensagem. O primeiro voto do mês é "
+            "grátis; os seguintes custam flingers, cada vez mais.\n"
+            "• **Sugestões:** o bot sorteia alguns títulos, e qualquer pessoa pode pagar para "
+            "sugerir outro.\n"
+            "• **Raid:** na virada do mês, o mais votado vira a raid. As inscrições ficam "
+            "abertas por poucos dias, no botão da mensagem.\n"
+            "• **Recompensa:** maior que a de uma quest comum, para cada inscrito que "
+            "completar o título no MAL dentro do prazo.\n"
+            "• A raid **não ocupa vaga** de quest nem inicia cooldown. Quem já tem o título na "
+            "lista (fora do plan to watch/read) não pode participar."
+        ),
+        "comandos": [
+            "raid_anime_adicionar", "raid_manga_adicionar",
+            "anime_raid_agora", "manga_raid_agora",
+            "anime_raid_teste", "manga_raid_teste",
+            "anime_raid_limpar", "manga_raid_limpar",
         ],
     },
     "roleta": {

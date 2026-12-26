@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List
 from config import BOT_CONFIG
+from utils.erros import erros
 
 # Termos que NÃO podem aparecer no título/tags do gif escolhido para cada período
 BLOCKLIST = {
@@ -76,7 +77,7 @@ class GiphyHandler:
 
                     return random.choice(pool)['images']['original']['url']
             except Exception as e:
-                print(f"Giphy API error: {e}")
+                erros.registrar(e, "Giphy API error")
                 return None
 
 

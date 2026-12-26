@@ -1,6 +1,8 @@
+import asyncio
 import json
 import sqlite3
 from io import BytesIO
+from contextlib import closing
 from datetime import datetime
 
 import aiohttp
@@ -9,21 +11,14 @@ from discord.ext import commands
 from discord import app_commands
 from PIL import Image, ImageDraw, ImageOps
 
-from cogs.mal_tracker import (
-    carregar_usuarios,
-    carregar_avatar,
-    carregar_capa,
-    salvar_capa,
-    BRASILIA,
-    MAL_API_BASE,
-    MAL_CLIENT_ID,
-)
+from cogs.mal_tracker import MAL_API_BASE, MAL_CLIENT_ID
 from cogs.mal_visual import (
     COR_ANIME,
     comprimir_capa,
     _SS,
     _BG,
     _CARD_BG,
+    _ROW_BG,
     _TEXT_MAIN,
     _TEXT_MUTED,
     _CARD_W,
@@ -36,14 +31,21 @@ from cogs.mal_visual import (
     _placeholder_avatar,
     _placeholder_cover,
     _truncar_texto,
+    _altura_maiusculas,
     _finalizar_canvas,
 )
 from cogs.mal_mensal import (
     calcular_estatisticas_usuario,
     parse_mes_str,
+    MSG_MES_INVALIDO,
     MESES_PT,
-    _MEDALHA_COR,
 )
+from cogs.utils.modificadores import ROTULO_GENERO
+from cogs.utils.titulos_utils import obter_titulos
+from database.mal_repo import carregar_avatar, carregar_capa, carregar_usuarios, salvar_capa
+from utils.erros import erros
+from utils.mal_comum import BRASILIA
+from utils.mal_api import mal_get
 
 DB_PATH = "usuarios.db"
 ANILIST_API = "https://graphql.anilist.co"
@@ -57,30 +59,33 @@ query ($idMal: Int, $type: MediaType) {
 }
 """
 
+# A nota do usuário só é comparada quando ao menos este número de outras pessoas
+# do servidor avaliou o título: a "média" de uma pessoa só não diz nada.
+MIN_OUTRAS_NOTAS = 2
+MAX_GENEROS = 4
+
 # Top 3: capas lado a lado na proporção real do pôster (_COVER_RATIO, mesma
-# usada nos cards de atualização), com uma barra escura semi-transparente
-# sobreposta na base de cada uma, com o nome e a nota. Sem pódio, sem "1º/2º/3º".
-# A altura da barra acompanha o texto (título em 1-2 linhas + nota).
+# usada nos cards de atualização), com uma barra escura semi-transparente na
+# base: título à esquerda (uma linha, com "…") e nota à direita.
 _BANNER_GAP        = 10
 _BANNER_BAR_ALPHA  = 165   # opacidade da barra (0-255, baixa = mais transparente)
-_BANNER_PAD        = 6     # respiro interno da barra
-_BANNER_LINE_H     = 18    # altura de cada linha do título
-_BANNER_NOTA_H     = 20    # altura da linha da nota
-_BANNER_MAX_LINHAS = 2     # título quebra em até 2 linhas, depois "..."
-_STAT_ROW_H        = 62    # era 46
+_BANNER_PAD        = 9     # respiro lateral da barra
+_BANNER_BAR_H      = 38
+_STAT_ROW_H        = 62
+_STAT_DETALHE_H    = 22    # linha extra da última fileira: detalhe da nota mais diferente
 _STAT_COLS         = 3
-_AV_TAM_HEADER     = 52
+_GENEROS_H         = 62    # rótulo + nomes + barras
+_AV_TAM_HEADER     = 72
 
 
 # ──────────────────────────────────────────────
 #  Dados — itens tocados no mês + nota atual do usuário
 # ──────────────────────────────────────────────
 #
-# mal_progresso_mensal não guarda nota (só progresso); a nota "do mês" é uma
+# mal_progresso_historico não guarda nota (só progresso); a nota "do mês" é uma
 # aproximação deliberada: pegamos a nota ATUAL em mal_snapshots pros itens
 # que tiveram atividade naquele mes_referencia. Não há histórico de nota por
-# mês no sistema — mesma limitação que o resto do app já assume (ver nota em
-# mal_tracker_cog._atualizar_progresso_mensal).
+# mês no sistema.
 
 def _buscar_itens_do_mes(username: str, mes: str) -> list[dict]:
     with sqlite3.connect(DB_PATH) as conn:
@@ -89,7 +94,7 @@ def _buscar_itens_do_mes(username: str, mes: str) -> list[dict]:
             """
             SELECT tipo, item_id, episodios_mes, capitulos_mes, volumes_mes,
                    completou_mes, duracao_ep_min, watched_at
-            FROM mal_progresso_mensal
+            FROM mal_progresso_historico
             WHERE username = ? AND mes_referencia = ?
             """,
             (username, mes),
@@ -107,7 +112,8 @@ def _buscar_itens_do_mes(username: str, mes: str) -> list[dict]:
             if row:
                 try:
                     score = json.loads(row[0]).get("score", 0) or 0
-                except Exception:
+                except Exception as e:
+                    erros.registrar(e, "ao ler a nota de um snapshot")
                     score = 0
 
             itens.append({
@@ -130,7 +136,7 @@ def _teve_atividade_real(item: dict) -> bool:
     volumes ou conclusão) — não apenas uma troca de nota.
 
     mal_snapshots só guarda o estado ATUAL (sem histórico), então não dá pra
-    confirmar isoladamente ali "o que mudou". Mas mal_progresso_mensal já
+    confirmar isoladamente ali "o que mudou". Mas mal_progresso_historico já
     responde essa pergunta de graça: se o item está aqui é porque seu
     mes_referencia bate com o mês consultado — e se, mesmo assim, todos os
     deltas (episodios_mes/capitulos_mes/volumes_mes/completou_mes) ficaram
@@ -182,6 +188,98 @@ def _mes_chave_anterior(mes_chave: str) -> str:
 # afirmar isso com confiança — por isso ficou de fora.
 
 
+def _formatar_tempo(minutos: int) -> str:
+    horas, resto = divmod(minutos, 60)
+    if not horas:
+        return f"{resto}min"
+    return f"{horas}h {resto}min" if resto else f"{horas}h"
+
+
+def _tempo_assistido(itens: list[dict]) -> int:
+    """Minutos de anime no mês. Episódio de duração desconhecida (0) não soma."""
+    return sum(i["episodios_mes"] * i["duracao_ep_min"] for i in itens if i["tipo"] == "anime")
+
+
+def _generos_do_mes(itens: list[dict]) -> list[tuple[str, int]]:
+    """
+    [(gênero, % dos títulos do mês)], do mais comum ao menos comum, no máximo MAX_GENEROS.
+    Um título tem vários gêneros, então as porcentagens não somam 100. Títulos sem gênero
+    no banco ficam fora da conta; gêneros sem rótulo (Hentai) não são exibidos.
+    """
+    contagem: dict[str, int] = {}
+    com_genero = 0
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        for tipo in ("anime", "manga"):
+            ids = [i["item_id"] for i in itens if i["tipo"] == tipo and _teve_atividade_real(i)]
+            if not ids:
+                continue
+            marcas = ",".join("?" * len(ids))
+            linhas = conn.execute(
+                f"SELECT t.{tipo}_id, g.nome FROM mal_{tipo}_generos t "
+                f"JOIN mal_generos g ON g.id = t.genero_id WHERE t.{tipo}_id IN ({marcas})",
+                ids,
+            ).fetchall()
+            com_genero += len({item_id for item_id, _ in linhas})
+            for _, nome in linhas:
+                if nome in ROTULO_GENERO:
+                    contagem[nome] = contagem.get(nome, 0) + 1
+
+    ordenados = sorted(contagem.items(), key=lambda g: (-g[1], ROTULO_GENERO[g[0]]))
+    return [(ROTULO_GENERO[nome], round(100 * n / com_genero)) for nome, n in ordenados[:MAX_GENEROS]]
+
+
+def _quests_do_mes(username: str, guild_id: int, mes: str) -> tuple[int, int]:
+    """
+    (quantidade, flingers recebidos) das quests de anime e mangá concluídas no mês neste
+    servidor, de qualquer origem. Não desconta gastos com reroll, filtros ou cooldown.
+    """
+    quantidade = flingers = 0
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        for tabela in ("anime_quests", "manga_quests"):
+            n, soma = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(recompensa), 0) FROM {tabela} "
+                "WHERE mal_username = ? AND guild_id = ? "
+                "AND status = 'completa' AND substr(concluida_em, 1, 7) = ?",
+                (username, guild_id, mes),
+            ).fetchone()
+            quantidade += n
+            flingers += soma
+    return quantidade, flingers
+
+
+def _nota_mais_diferente(username: str, guild_id: int, itens: list[dict]) -> dict | None:
+    """
+    O item do mês cuja nota mais se afasta da média dos outros do servidor, com a chave
+    extra `media`. None se nenhum tiver MIN_OUTRAS_NOTAS avaliações. Outras contas da
+    mesma pessoa não contam como "outros".
+    """
+    avaliados = [i for i in itens if i["score"] > 0 and _teve_atividade_real(i)]
+    melhor = None
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        dono = conn.execute(
+            "SELECT discord FROM mal_usuarios WHERE guild_id = ? AND username = ?", (guild_id, username)
+        ).fetchone()
+        discord_id = dono[0] if dono else None
+        outros = [u for (u,) in conn.execute(
+            "SELECT username FROM mal_usuarios WHERE guild_id = ? AND username <> ? "
+            "AND (discord IS NULL OR discord IS NOT ?)",
+            (guild_id, username, discord_id),
+        )]
+        marcas = ",".join("?" * len(outros))
+        for item in avaliados:
+            linhas = conn.execute(
+                f"SELECT snapshot FROM mal_snapshots WHERE username IN ({marcas}) AND tipo = ? AND item_id = ?",
+                (*outros, item["tipo"], item["item_id"]),
+            ).fetchall()
+            notas = [n for (snap,) in linhas if (n := json.loads(snap).get("score") or 0) > 0]
+            if len(notas) < MIN_OUTRAS_NOTAS:
+                continue
+            media = sum(notas) / len(notas)
+            if melhor is None or abs(item["score"] - media) > abs(melhor["score"] - melhor["media"]):
+                melhor = {**item, "media": media}
+    return melhor
+
+
 # ──────────────────────────────────────────────
 #  Título + capa (MAL, com fallback AniList — mesmo padrão do mal_top)
 # ──────────────────────────────────────────────
@@ -206,7 +304,8 @@ async def _buscar_info_anilist(session: aiohttp.ClientSession, tipo: str, item_i
                 "title": titulo_obj.get("english") or titulo_obj.get("romaji"),
                 "capa_url": capa_obj.get("medium") or capa_obj.get("large"),
             }
-    except Exception:
+    except Exception as e:
+        erros.registrar(e, "ao buscar dados para o resumo")
         return None
 
 
@@ -214,10 +313,10 @@ async def _buscar_info_mal(session: aiohttp.ClientSession, tipo: str, item_id: s
     endpoint = "anime" if tipo == "anime" else "manga"
     url = f"{MAL_API_BASE}/{endpoint}/{item_id}"
     try:
-        async with session.get(
-            url,
+        async with mal_get(
+            session, url,
             params={"fields": "title,main_picture"},
-            timeout=aiohttp.ClientTimeout(total=10),
+            timeout=aiohttp.ClientTimeout(total=10), comando=True,
         ) as resp:
             if resp.status == 200:
                 data = await resp.json()
@@ -225,8 +324,8 @@ async def _buscar_info_mal(session: aiohttp.ClientSession, tipo: str, item_id: s
                 capa = data.get("main_picture", {}) or {}
                 if titulo:
                     return {"title": titulo, "capa_url": capa.get("medium") or capa.get("large")}
-    except Exception:
-        pass
+    except Exception as e:
+        erros.registrar(e, "ao buscar dados para o resumo")
     return await _buscar_info_anilist(session, tipo, item_id)
 
 
@@ -235,8 +334,8 @@ async def _baixar_bytes(session: aiohttp.ClientSession, url: str) -> bytes | Non
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
             if resp.status == 200:
                 return await resp.read()
-    except Exception:
-        pass
+    except Exception as e:
+        erros.registrar(e, "ao buscar dados para o resumo")
     return None
 
 
@@ -251,7 +350,8 @@ async def _obter_capa(session: aiohttp.ClientSession, item_id: str, tipo: str, u
         return None
     try:
         comprimido = comprimir_capa(img_bytes)
-    except Exception:
+    except Exception as e:
+        erros.registrar(e, "ao preparar uma capa do resumo")
         return None
     salvar_capa(item_id, tipo, comprimido)
     return comprimido
@@ -261,54 +361,65 @@ async def _obter_capa(session: aiohttp.ClientSession, item_id: str, tipo: str, u
 #  Montagem dos dados do resumo
 # ──────────────────────────────────────────────
 
-async def montar_resumo(username: str, mes_chave: str) -> dict | None:
-    """
-    Retorna {"stats": ..., "capitulos": int, "top3": [...]} ou None se o
-    usuário não teve nenhuma atividade registrada naquele mês.
-    `stats` reaproveita calcular_estatisticas_usuario do mal_mensal (mesma
-    ponderação de episódios por duração já usada no ranking do servidor).
-    """
+def _coletar_dados(username: str, mes_chave: str, guild_id: int) -> dict | None:
+    """Tudo que sai do banco. Bloqueante. None se não houve atividade no mês."""
     itens = _buscar_itens_do_mes(username, mes_chave)
     # Se NENHUM item teve progresso real (só trocas de nota, ver
     # _teve_atividade_real), trata como se o mês não tivesse atividade —
-    # senão o comando mostraria um card "vazio" (0 episódios, 0 volumes,
-    # pódio sem ninguém) só porque alguém reavaliou algo de outro mês.
-    if not itens or not any(_teve_atividade_real(i) for i in itens):
+    # senão o comando mostraria um card "vazio" só porque alguém reavaliou
+    # algo de outro mês.
+    if not any(_teve_atividade_real(i) for i in itens):
         return None
 
-    stats = calcular_estatisticas_usuario(username, mes_chave)
-    capitulos = sum(i["capitulos_mes"] for i in itens if i["tipo"] == "manga")
-    top3_raw = _top3_por_nota(itens)
-
+    quests, flingers_quests = _quests_do_mes(username, guild_id, mes_chave)
     nota_media = _nota_media(itens)
+    nota_media_anterior = _nota_media(_buscar_itens_do_mes(username, _mes_chave_anterior(mes_chave)))
+    return {
+        "stats":          calcular_estatisticas_usuario(username, mes_chave),
+        "capitulos":      sum(i["capitulos_mes"] for i in itens if i["tipo"] == "manga"),
+        "minutos":        _tempo_assistido(itens),
+        "quests":         quests,
+        "flingers_quests": flingers_quests,
+        "generos":        _generos_do_mes(itens),
+        "nota_diferente": _nota_mais_diferente(username, guild_id, itens),
+        "top3":           _top3_por_nota(itens),
+        "nota_media":     nota_media,
+        "delta_nota": (
+            round(nota_media - nota_media_anterior, 2)
+            if nota_media is not None and nota_media_anterior is not None
+            else None
+        ),
+    }
 
-    # Mês anterior — só pra comparar a nota média (uma consulta leve a mais;
-    # não precisa buscar título/capa de nada aqui).
-    itens_mes_anterior = _buscar_itens_do_mes(username, _mes_chave_anterior(mes_chave))
-    nota_media_anterior = _nota_media(itens_mes_anterior)
-    delta_nota = (
-        round(nota_media - nota_media_anterior, 2)
-        if nota_media is not None and nota_media_anterior is not None
-        else None
-    )
+
+async def montar_resumo(username: str, mes_chave: str, guild_id: int) -> dict | None:
+    """
+    Dados do card (ver _coletar_dados), com título e capa do top 3 e título da nota mais
+    diferente. None se o usuário não teve nenhuma atividade registrada naquele mês.
+    """
+    dados = await asyncio.to_thread(_coletar_dados, username, mes_chave, guild_id)
+    if dados is None:
+        return None
+
+    def sem_titulo(item: dict) -> str:
+        return f"{'Anime' if item['tipo'] == 'anime' else 'Mangá'} #{item['item_id']}"
 
     top3 = []
     async with aiohttp.ClientSession(headers={"X-MAL-CLIENT-ID": MAL_CLIENT_ID}) as session:
-        for item in top3_raw:
+        for item in dados["top3"]:
             info = await _buscar_info_mal(session, item["tipo"], item["item_id"]) or {}
-            titulo = info.get("title") or (
-                f"{'Anime' if item['tipo'] == 'anime' else 'Mangá'} #{item['item_id']}"
-            )
             capa = await _obter_capa(session, item["item_id"], item["tipo"], info.get("capa_url"))
-            top3.append({**item, "titulo": titulo, "capa": capa})
+            top3.append({**item, "titulo": info.get("title") or sem_titulo(item), "capa": capa})
+    dados["top3"] = top3
 
-    return {
-        "stats":       stats,
-        "capitulos":   capitulos,
-        "top3":        top3,
-        "nota_media":  nota_media,
-        "delta_nota":  delta_nota,
-    }
+    diferente = dados["nota_diferente"]
+    if diferente:
+        tipo, item_id = diferente["tipo"], diferente["item_id"]
+        titulo = next((i["titulo"] for i in top3 if (i["tipo"], i["item_id"]) == (tipo, item_id)), None)
+        if titulo is None:
+            titulo = (await obter_titulos(tipo, [item_id])).get(item_id)
+        diferente["titulo"] = titulo or sem_titulo(diferente)
+    return dados
 
 
 def _formatar_delta(delta: float | None) -> str:
@@ -323,166 +434,161 @@ def _formatar_delta(delta: float | None) -> str:
 #  Card visual — cabeçalho + banners do top 3 + estatísticas
 # ──────────────────────────────────────────────
 
-def _quebrar_titulo(draw, texto: str, fonte, largura_max: float, max_linhas: int = 2) -> list[str]:
-    """Quebra o texto por palavras em até `max_linhas`; se sobrar, termina com '...'."""
-    def cabe(t: str) -> bool:
-        return draw.textlength(t, font=fonte) <= largura_max
-
-    def com_reticencias(t: str) -> str:
-        while t and not cabe(t + "..."):
-            t = t[:-1]
-        return t.rstrip() + "..."
-
-    linhas, atual = [], ""
-    for palavra in texto.split():
-        teste = f"{atual} {palavra}".strip()
-        if cabe(teste) or not atual:
-            atual = teste
-        else:
-            linhas.append(atual)
-            atual = palavra
-    if atual:
-        linhas.append(atual)
-
-    if len(linhas) > max_linhas:
-        linhas = linhas[:max_linhas]
-        linhas[-1] = com_reticencias(linhas[-1])
-
-    # palavra gigante que não cabe nem sozinha na linha
-    return [l if cabe(l) else com_reticencias(l) for l in linhas] or [""]
-
-
 def gerar_imagem_resumo(username: str, avatar_bytes: bytes | None, mes: int, ano: int, dados: dict) -> bytes:
     s = _SS
     pad, card_w = _PAD * s, _CARD_W * s
 
-    f_user      = _fonte(24 * s, negrito=True)
-    f_sub       = _fonte(15 * s)
-    f_titulo_it = _fonte(14 * s, negrito=True)
-    f_nota      = _fonte(16 * s, negrito=True)
-    f_stat_lbl  = _fonte(16 * s)                  # era 13
-    f_stat_val  = _fonte(26 * s, negrito=True)    # era 20
+    f_user      = _fonte(32 * s, negrito=True)
+    f_sub       = _fonte(18 * s)
+    f_titulo_it = _fonte(15 * s, negrito=True)
+    f_nota      = _fonte(20 * s, negrito=True)
+    f_stat_lbl  = _fonte(16 * s)
+    f_stat_val  = _fonte(26 * s, negrito=True)
+    f_stat_nome = _fonte(20 * s, negrito=True)    # valor que é um título, não um número
+    f_detalhe   = _fonte(14 * s)
     f_vazio     = _fonte(15 * s)
 
     stats = dados["stats"]
-    capitulos = dados["capitulos"]
     top3 = dados["top3"]
-    nota_media = dados["nota_media"]
-    delta_nota = dados["delta_nota"]
+    generos = dados["generos"]
+    diferente = dados["nota_diferente"]
 
-    # "Nota média" já embute a comparação com o mês passado numa estatística
-    # só (em vez de duas), pra caber certinho nas 7 que sobraram.
-    if nota_media is not None:
-        valor_nota_media = f"{nota_media:.1f}"
-        if delta_nota is not None:
-            valor_nota_media += f" ({_formatar_delta(delta_nota)})"
-    else:
-        valor_nota_media = "—"
+    # "Nota média" já embute a comparação com o mês passado.
+    valor_nota_media = "—"
+    if dados["nota_media"] is not None:
+        valor_nota_media = f"{dados['nota_media']:.1f}"
+        if dados["delta_nota"] is not None:
+            valor_nota_media += f" ({_formatar_delta(dados['delta_nota'])})"
 
+    # Nota mais diferente: o título em destaque; embaixo, a nota, a média dos outros e a diferença
+    titulo_diferente, detalhe_diferente = "—", ""
+    if diferente:
+        media = round(diferente["media"], 1)
+        titulo_diferente = diferente["titulo"]
+        detalhe_diferente = (
+            f"Nota {diferente['score']} · servidor {media:.1f} ({_formatar_delta(diferente['score'] - media)})"
+        )
+
+    # (rótulo, valor, complemento ao lado do valor, detalhe embaixo): 9 itens, 3 por linha
     pares_stats = [
-        ("Episódios assistidos", str(stats["episodios"])),
-        ("Animes completos",     str(stats["animes_completos"])),
-        ("Capítulos lidos",      str(capitulos)),
-        ("Volumes lidos",        str(stats["volumes"])),
-        ("Mangás completos",     str(stats["mangas_completos"])),
-        ("Pontuação (ranking)",  str(stats["pontuacao"])),
-        ("Nota média",           valor_nota_media),
+        ("Tempo assistido",      _formatar_tempo(dados["minutos"]), "", ""),
+        ("Episódios assistidos", str(stats["episodios"]), "", ""),
+        ("Animes completos",     str(stats["animes_completos"]), "", ""),
+        ("Capítulos lidos",      str(dados["capitulos"]), "", ""),
+        ("Volumes lidos",        str(stats["volumes"]), "", ""),
+        ("Mangás completos",     str(stats["mangas_completos"]), "", ""),
+        ("Quests completas",     str(dados["quests"]),
+         f"+{dados['flingers_quests']:,} flingers".replace(",", ".") if dados["quests"] else "", ""),
+        ("Nota média",           valor_nota_media, "", ""),
+        ("Nota mais diferente",  titulo_diferente, "", detalhe_diferente),
     ]
 
     # ── Alturas dos blocos ──
     av_tam = _AV_TAM_HEADER * s
-    header_h = av_tam + 16 * s
     gap = _BANNER_GAP * s
+    esp = 16 * s                 # entre os blocos
 
-    # Capas lado a lado (3 colunas), na proporção REAL do pôster — a
-    # largura da coluna precisa ser calculada antes da altura da capa.
+    # Capas lado a lado (3 colunas), na proporção REAL do pôster.
     n_colunas = 3
-    largura_colunas = card_w - pad * 2
-    col_w = (largura_colunas - gap * (n_colunas - 1)) / n_colunas
-    cov_h = col_w / _COVER_RATIO
-
-    bloco_capas_h = cov_h if top3 else (26 * s)
+    cov_w = (card_w - pad * 2 - gap * (n_colunas - 1)) // n_colunas
+    cov_h = round(cov_w / _COVER_RATIO)
+    bloco_capas_h = cov_h if top3 else 26 * s
 
     linhas_stats = (len(pares_stats) + _STAT_COLS - 1) // _STAT_COLS
-    stats_h = linhas_stats * _STAT_ROW_H * s
+    stats_h = (linhas_stats * _STAT_ROW_H + (_STAT_DETALHE_H if diferente else 0)) * s
+    generos_h = _GENEROS_H * s if generos else 0
 
-    # col_w/cov_h vêm de divisões (ficam float) — Image.new exige altura
-    # inteira, daí o arredondamento aqui no final.
-    altura = int(round(pad + header_h + gap + bloco_capas_h + gap + stats_h + pad))
+    altura = pad + av_tam + esp + bloco_capas_h + esp + stats_h + generos_h + pad
 
     # ── Canvas ──
     canvas = Image.new("RGB", (card_w, altura), _BG)
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle((0, 0, card_w - 1, altura - 1), radius=14 * s, fill=_CARD_BG)
 
-    # ── Cabeçalho: avatar + nome + subtítulo (estilo mal_tracker) ──
+    # ── Cabeçalho: avatar + nome + subtítulo ──
     avatar_img = _abrir_imagem(avatar_bytes, _placeholder_avatar())
     av = ImageOps.fit(avatar_img, (av_tam, av_tam))
     canvas.paste(av, (pad, pad), _mascara_circular((av_tam, av_tam)))
-    draw.ellipse((pad, pad, pad + av_tam, pad + av_tam), outline=COR_ANIME, width=3 * s)
 
-    tx = pad + av_tam + 16 * s
-    draw.text((tx, pad), f"@{username}", font=f_user, fill=(255, 255, 255))
-    draw.text((tx, pad + 30 * s), f"Resumo de {MESES_PT[mes]} de {ano}", font=f_sub, fill=_TEXT_MUTED)
+    # Nome e subtítulo centralizados com o avatar, medidos pela altura das maiúsculas
+    tx = pad + av_tam + 18 * s
+    user_dy, user_h = _altura_maiusculas(f_user)
+    sub_dy, sub_h = _altura_maiusculas(f_sub)
+    esp_nome = 15 * s
+    ty = pad + (av_tam - user_h - esp_nome - sub_h) // 2
+    nome = _truncar_texto(draw, f"@{username}", f_user, card_w - pad - tx)
+    draw.text((tx, ty - user_dy), nome, font=f_user, fill=(255, 255, 255))
+    draw.text((tx, ty + user_h + esp_nome - sub_dy), f"Resumo de {MESES_PT[mes]} de {ano}", font=f_sub, fill=_TEXT_MUTED)
 
-    y = pad + header_h + gap
+    y = pad + av_tam + esp
 
-    # ── Top 3 em colunas, capa na proporção real + barra semi-transparente
-    # sobreposta na base, com o nome (até 2 linhas) e a nota — sem "1º/2º/3º".
+    # ── Top 3 ──
     if top3:
-        cov_w_i, cov_h_i = int(col_w), int(cov_h)
-        pad_in = _BANNER_PAD * s
-        line_h = _BANNER_LINE_H * s
-        nota_h = _BANNER_NOTA_H * s
+        pad_in, bar_h = _BANNER_PAD * s, _BANNER_BAR_H * s
+        mascara = _mascara_arredondada((cov_w, cov_h), 10 * s)
+        titulo_dy, titulo_h = _altura_maiusculas(f_titulo_it)
+        nota_dy, nota_h = _altura_maiusculas(f_nota)
+        bar_y = y + cov_h - bar_h
 
-        for idx, item in enumerate(top3, start=1):
-            cor = _MEDALHA_COR.get(idx, _TEXT_MUTED)
-            col_x = int(pad + (idx - 1) * (col_w + gap))
-
-            # Título quebrado em até 2 linhas (com "..." se passar disso)
-            linhas_titulo = _quebrar_titulo(
-                draw, item["titulo"], f_titulo_it,
-                col_w - pad_in * 2, _BANNER_MAX_LINHAS,
-            )
-
-            # Altura da barra acompanha o conteúdo: 1 linha = barra menor
-            bar_h_i = min(
-                cov_h_i,
-                int(pad_in + len(linhas_titulo) * line_h + 2 * s + nota_h + pad_in),
-            )
-            bar_y_local = cov_h_i - bar_h_i
+        for idx, item in enumerate(top3):
+            col_x = pad + idx * (cov_w + gap)
 
             # Compõe a barra DENTRO da capa e só depois aplica a máscara
             # arredondada, assim os cantos de baixo ficam arredondados.
-            cover_img = _abrir_imagem(item.get("capa"), _placeholder_cover())
-            cov = ImageOps.fit(cover_img, (cov_w_i, cov_h_i)).convert("RGB")
-            overlay = Image.new("RGBA", (cov_w_i, bar_h_i), (0, 0, 0, _BANNER_BAR_ALPHA))
-            cov.paste(overlay.convert("RGB"), (0, bar_y_local), overlay)
-            canvas.paste(cov, (col_x, int(y)), _mascara_arredondada((cov_w_i, cov_h_i), 10 * s))
+            cov = ImageOps.fit(_abrir_imagem(item.get("capa"), _placeholder_cover()), (cov_w, cov_h)).convert("RGB")
+            overlay = Image.new("RGBA", (cov_w, bar_h), (0, 0, 0, _BANNER_BAR_ALPHA))
+            cov.paste(overlay.convert("RGB"), (0, cov_h - bar_h), overlay)
+            canvas.paste(cov, (col_x, y), mascara)
 
-            # Texto: título (1-2 linhas) e nota logo abaixo
-            bar_y = int(y) + bar_y_local
-            ty = bar_y + pad_in
-            for linha in linhas_titulo:
-                draw.text((col_x + pad_in, ty), linha, font=f_titulo_it, fill=(255, 255, 255))
-                ty += line_h
-            draw.text((col_x + pad_in, ty + 2 * s), str(item["score"]), font=f_nota, fill=cor)
+            nota = str(item["score"])
+            nota_x = col_x + cov_w - pad_in - draw.textlength(nota, font=f_nota)
+            draw.text((nota_x, bar_y + (bar_h - nota_h) // 2 - nota_dy), nota, font=f_nota, fill=(255, 255, 255))
 
-        y += cov_h + gap
+            titulo = _truncar_texto(draw, item["titulo"], f_titulo_it, nota_x - 10 * s - (col_x + pad_in))
+            draw.text((col_x + pad_in, bar_y + (bar_h - titulo_h) // 2 - titulo_dy), titulo,
+                      font=f_titulo_it, fill=(255, 255, 255))
     else:
         draw.text((pad, y), "Nenhuma nota registrada neste mês.", font=f_vazio, fill=_TEXT_MUTED)
-        y += 26 * s + gap
+    y += bloco_capas_h + esp
 
-    # ── Estatísticas (grade 3 colunas, 7 itens — a última linha fica com 1 só) ──
-    col_w_stats = (card_w - pad * 2) / _STAT_COLS
-    for i, (label, valor) in enumerate(pares_stats):
-        col = i % _STAT_COLS
-        lin = i // _STAT_COLS
-        sx = pad + col * col_w_stats
-        sy = y + lin * _STAT_ROW_H * s
+    # ── Estatísticas (grade 3x3) ──
+    col_w = (card_w - pad * 2) // _STAT_COLS
+    val_dy, val_h = _altura_maiusculas(f_stat_val)
+    det_dy, det_h = _altura_maiusculas(f_detalhe)
+    for i, (label, valor, complemento, detalhe) in enumerate(pares_stats):
+        sx = pad + (i % _STAT_COLS) * col_w
+        sy = y + (i // _STAT_COLS) * _STAT_ROW_H * s
 
         draw.text((sx, sy), label, font=f_stat_lbl, fill=_TEXT_MUTED)
+        base = sy + 21 * s + val_dy + val_h      # linha de base comum a todos os valores
+        if detalhe:
+            nome_dy, nome_h = _altura_maiusculas(f_stat_nome)
+            valor = _truncar_texto(draw, valor, f_stat_nome, col_w - 4 * s)
+            draw.text((sx, base - nome_h - nome_dy), valor, font=f_stat_nome, fill=(255, 255, 255))
+            draw.text((sx, sy + 54 * s), detalhe, font=f_detalhe, fill=_TEXT_MUTED)
+            continue
         draw.text((sx, sy + 21 * s), valor, font=f_stat_val, fill=(255, 255, 255))
+        if complemento:
+            cx = sx + draw.textlength(valor, font=f_stat_val) + 8 * s
+            draw.text((cx, base - det_h - det_dy), complemento, font=f_detalhe, fill=_TEXT_MUTED)
+    y += stats_h
+
+    # ── Gêneros: nome, % dos títulos do mês e barra ──
+    if generos:
+        draw.text((pad, y), "Gêneros mais vistos (% dos títulos)", font=f_stat_lbl, fill=_TEXT_MUTED)
+        vao, barra_h = 16 * s, 6 * s
+        gen_w = (card_w - pad * 2 - vao * (MAX_GENEROS - 1)) // MAX_GENEROS
+        for i, (nome, pct) in enumerate(generos):
+            gx, gy = pad + i * (gen_w + vao), y + 27 * s
+            texto_pct = f"{pct}%"
+            pct_x = gx + gen_w - draw.textlength(texto_pct, font=f_detalhe)
+            draw.text((pct_x, gy), texto_pct, font=f_detalhe, fill=(255, 255, 255))
+            draw.text((gx, gy), _truncar_texto(draw, nome, f_detalhe, pct_x - 6 * s - gx), font=f_detalhe, fill=_TEXT_MAIN)
+
+            by = gy + 23 * s
+            draw.rounded_rectangle((gx, by, gx + gen_w - 1, by + barra_h - 1), radius=barra_h // 2, fill=_ROW_BG)
+            cheio = max(barra_h, gen_w * pct // 100)
+            draw.rounded_rectangle((gx, by, gx + cheio - 1, by + barra_h - 1), radius=barra_h // 2, fill=COR_ANIME)
 
     return _finalizar_canvas(canvas)
 
@@ -519,18 +625,24 @@ class ResumoMesCog(commands.Cog):
             return
 
         agora = datetime.now(BRASILIA)
-        ano_alvo, mes_alvo = parse_mes_str(mes, agora)
+        alvo = parse_mes_str(mes, agora)
+        if alvo is None:
+            await interaction.followup.send(MSG_MES_INVALIDO, ephemeral=True)
+            return
+        ano_alvo, mes_alvo = alvo
         mes_chave = f"{ano_alvo:04d}-{mes_alvo:02d}"
 
-        dados = await montar_resumo(username_real, mes_chave)
+        dados = await montar_resumo(username_real, mes_chave, interaction.guild_id)
         if dados is None:
             await interaction.followup.send(
                 f"📊 Nenhuma atividade de `{username_real}` registrada em **{MESES_PT[mes_alvo]} de {ano_alvo}**."
             )
             return
 
-        avatar_bytes = carregar_avatar(username_real)
-        png_bytes = gerar_imagem_resumo(username_real, avatar_bytes, mes_alvo, ano_alvo, dados)
+        avatar_bytes = await asyncio.to_thread(carregar_avatar, username_real)
+        png_bytes = await asyncio.to_thread(
+            gerar_imagem_resumo, username_real, avatar_bytes, mes_alvo, ano_alvo, dados
+        )
 
         buffer = BytesIO(png_bytes)
         buffer.seek(0)
