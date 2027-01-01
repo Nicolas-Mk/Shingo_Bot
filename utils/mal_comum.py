@@ -21,6 +21,16 @@ def url_perfil(username: str, fonte: str) -> str:
     return f"https://myanimelist.net/profile/{username}"
 
 
+def formato_do_anilist(formato: str | None, pais: str | None) -> str | None:
+    """Formato de mangá do AniList com o nome que o MAL usa. O AniList só separa
+    manhwa, manhua e light novel pelo país de origem."""
+    if formato == "NOVEL":
+        return "light_novel" if pais == "JP" else "novel"
+    if formato == "MANGA":
+        return {"KR": "manhwa", "CN": "manhua", "TW": "manhua"}.get(pais, "manga")
+    return formato.lower() if formato else None
+
+
 TODOS_STATUS_ANIME = ["watching", "completed", "on_hold", "dropped", "plan_to_watch"]
 TODOS_STATUS_MANGA = ["reading",  "completed", "on_hold", "dropped", "plan_to_read"]
 

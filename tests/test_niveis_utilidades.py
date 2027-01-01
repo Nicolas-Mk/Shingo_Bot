@@ -11,6 +11,7 @@ from tests.base import ANA, GUILD, RAIZ, Canal, Interacao, Pessoa, TesteBot, ban
 
 import cogs.utility as utility
 import cogs.voice_xp as voice_xp
+from cogs.config_cog import set_modulo_ativo
 from cogs.user_profile import UserProfileCog
 from cogs.voice_xp import VoiceXPCog
 from utils import niveis
@@ -138,12 +139,15 @@ class TestXpCall(TesteBot):
         self.canal.falhar = lambda k: erro_http(50013, 403)
         await self.voz(1); self.andar(600); await self.voz(None); self.assertEqual(self.total(), 240)
 
-
-class TestPerfil(TesteBot):
-    async def test_descricao_longa_cabe_no_discord(self):
-        self.jogador(descricao="x" * 5000); i = Interacao()
-        await UserProfileCog.perfil.callback(NS(), i)
-        self.assertLessEqual(i.view.content_length(), 4000)
+    async def test_aviso_so_menciona_com_o_ping_ligado(self):
+        for ping in (True, False):
+            with self.subTest(ping=ping):
+                sql("DELETE FROM usuarios"); self.jogador(); self.canal.enviadas.clear()
+                set_modulo_ativo(GUILD, "levelup_ping", ping)
+                await self.voz(1); self.andar(600); await self.voz(None)
+                texto = str(self.canal.enviadas[0])
+                self.assertEqual(self.membro.mention in texto, ping)
+                self.assertIn(self.membro.mention if ping else self.membro.display_name, texto)
 
 
 class TestAnonimo(TesteBot):

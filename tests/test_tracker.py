@@ -10,6 +10,7 @@ import database.mal_repo as repo
 import views.mal_views as telas
 from cogs.config_cog import set_config
 from cogs.mal_mensal import calcular_estatisticas_usuario
+from utils.mal_comum import formato_do_anilist
 
 OUTRA = 888
 
@@ -201,6 +202,27 @@ class TestTracker(TesteBot):
         meses = sql("SELECT mes_referencia, episodios_mes FROM mal_progresso_historico ORDER BY 1")
         self.assertEqual(([ep for _, ep in meses], self.episodios()), ([4, 2], 2))
         self.assertEqual([calcular_estatisticas_usuario("zz", mes)["episodios"] for mes, _ in meses], [4, 2])
+
+    async def test_guarda_o_formato_dos_mangas(self):
+        def manga(item, formato, visto=5):
+            e = entrada(item, 100 if visto == 5 else 0, visto, "reading", "manga")
+            e["node"]["media_type"] = formato
+            return e
+        sql("INSERT INTO mal_manga_info (manga_id, ano) VALUES ('1', 2010)")
+        self.listas["zz", "manga"] = [manga(1, "manga"), manga(2, None)]
+        await self.sincronizar([])
+        consulta = "SELECT manga_id, ano, formato FROM mal_manga_info ORDER BY 1"
+        self.assertEqual(sql(consulta), [("1", 2010, "manga")])
+        self.listas["zz", "manga"] = [manga(3, "light_novel", 7), manga(1, None), manga(2, "manhwa")]
+        await self.cog.verificar_guild(GUILD)
+        self.assertEqual(sql(consulta), [("1", 2010, "manga"), ("2", None, "manhwa"), ("3", None, "light_novel")])
+
+    def test_formato_do_anilist_usa_os_nomes_do_mal(self):
+        for entra, sai in {("NOVEL", "JP"): "light_novel", ("NOVEL", "KR"): "novel", ("MANGA", "JP"): "manga",
+                           ("MANGA", "KR"): "manhwa", ("MANGA", "CN"): "manhua", ("ONE_SHOT", "JP"): "one_shot",
+                           (None, None): None}.items():
+            with self.subTest(entra):
+                self.assertEqual(formato_do_anilist(*entra), sai)
 
     def test_tirar_da_lista_apaga_so_o_ultimo_mes(self):
         for mes, ep in (("2025-11", 5), ("2025-12", 7)):

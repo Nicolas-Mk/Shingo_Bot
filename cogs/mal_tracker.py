@@ -27,14 +27,14 @@ from database.mal_repo import (
     carregar_todos_usuarios, carregar_usuarios, conectar_mu, conta_do_discord, criar_baseline_progresso,
     descartar_cards_vencidos, dono_da_conta, enfileirar_cards, fonte_cadastrada, guilds_do_usuario,
     marcar_sync_concluido, registrar_verificacao, remover_cards_pendentes, remover_itens,
-    salvar_avatar, salvar_capa, salvar_progresso_mensal_em_lote, salvar_snapshots_em_lote,
+    salvar_avatar, salvar_capa, salvar_formatos, salvar_progresso_mensal_em_lote, salvar_snapshots_em_lote,
     salvar_usuario, trocar_dono,
 )
 from utils.erros import erros
 from utils.mal_api import mal_get
 from utils.mal_comum import (
     BRASILIA, FONTE_ANILIST, FONTE_MAL, ROTULOS_ANIME, ROTULOS_MANGA, STATUS_ANIME, STATUS_MANGA,
-    TODOS_STATUS_ANIME, TODOS_STATUS_MANGA, nome_fonte, url_perfil,
+    TODOS_STATUS_ANIME, TODOS_STATUS_MANGA, formato_do_anilist, nome_fonte, url_perfil,
 )
 from views.mal_views import (
     MalEntradaView, MalFiltroToggleConfirmView, MalFiltrosView, MalListaView,
@@ -140,6 +140,8 @@ query ($name: String, $type: MediaType, $page: Int, $perPage: Int) {
         episodes
         duration
         chapters
+        format
+        countryOfOrigin
       }
     }
   }
@@ -188,6 +190,11 @@ def _duracao_min_do_node(node: dict) -> int:
 # ──────────────────────────────────────────────
 #  Utilitários da API do AniList
 # ──────────────────────────────────────────────
+
+def _formatos(itens: list[dict]) -> dict[str, str]:
+    """{ item_id: formato } dos mangás cuja resposta trouxe o formato."""
+    return {str(i["node"]["id"]): i["node"]["media_type"] for i in itens if i["node"].get("media_type")}
+
 
 def _normalizar_anilist(entry: dict, tipo: str) -> dict:
     """
@@ -239,6 +246,7 @@ def _normalizar_anilist(entry: dict, tipo: str) -> dict:
         ls["num_volumes_read"]  = entry.get("progressVolumes") or 0
         ls["is_rereading"]      = st == "REPEATING"
         node["num_chapters"]    = m.get("chapters") or 0
+        node["media_type"]      = formato_do_anilist(m.get("format"), m.get("countryOfOrigin"))
 
     return {"node": node, "list_status": ls}
 
@@ -344,7 +352,7 @@ class MalTrackerCog(commands.Cog):
         # num_episodes/num_chapters é o total da obra, usado para exibir "EP 15 de 24".
         # average_episode_duration (segundos) só existe pra anime — usado pelo
         # /mal_mensal pra normalizar a pontuação de episódios por duração real.
-        campos = "list_status,main_picture,num_episodes,average_episode_duration" if tipo == "anime" else "list_status,main_picture,num_chapters,num_volumes"
+        campos = "list_status,main_picture,num_episodes,average_episode_duration" if tipo == "anime" else "list_status,main_picture,num_chapters,num_volumes,media_type"
         params = {
             "fields": campos,
             "sort":   "list_updated_at",
@@ -552,6 +560,8 @@ class MalTrackerCog(commands.Cog):
                 for item in pagina
             ]
             salvar_snapshots_em_lote(username, tipo, upserts)
+            if tipo == "manga":
+                salvar_formatos(_formatos(pagina))
 
             # Baseline zerado na tabela de progresso mensal — o histórico de
             # antes de o bot existir não conta como progresso "do mês"; o
@@ -1110,6 +1120,7 @@ class MalTrackerCog(commands.Cog):
         salvar_snapshots_em_lote(username, "manga", upserts_manga)
         salvar_progresso_mensal_em_lote(username, "anime", upserts_progresso_anime)
         salvar_progresso_mensal_em_lote(username, "manga", upserts_progresso_manga)
+        salvar_formatos(_formatos(itens_manga or []))
 
         # Só quando a busca deu certo: após uma falha, o próximo ciclo cobre o intervalo todo.
         if itens_anime is not None:

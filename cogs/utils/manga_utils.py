@@ -469,14 +469,15 @@ class MangaUtils(AnimeUtils):
     async def sortear(self, ids: list[int], formato: str, min_vols: int, max_vols: int,
                       genero: str | None = None, inicio_data: int | None = None,
                       fim_data: int | None = None, excluir: list[int] | None = None,
-                      mods=None):
+                      mods=None, dropados: set[int] = frozenset()):
         """
         Retorna o mangá sorteado ou None. Mesma lógica do AnimeUtils.sortear, mas com
         volumes, só FINALIZADOS e piso de popularidade de POPULARIDADE_MIN_MANGA.
         One-shot não filtra volumes (muitos vêm sem contagem no AniList).
+        `dropados`: lidos pela metade, não liberam a sequência (ver AnimeUtils.sortear).
         `mods`: modificadores semanal/sazonal (ver cogs/utils/modificadores.py).
         """
-        vistos = set(ids)
+        vistos = set(ids) - dropados
         base = {
             "ids": ids + (excluir or []),
             "format": formato,

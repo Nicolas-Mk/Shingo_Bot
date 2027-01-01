@@ -39,6 +39,7 @@ from cogs.mal_mensal import (
     parse_mes_str,
     MSG_MES_INVALIDO,
     MESES_PT,
+    _formatar_tempo,
 )
 from cogs.utils.modificadores import ROTULO_GENERO
 from cogs.utils.titulos_utils import obter_titulos
@@ -186,13 +187,6 @@ def _mes_chave_anterior(mes_chave: str) -> str:
 # de verdade (se o item foi tocado em dias diferentes no mesmo mês, só o
 # último "herda" o total). Sem uma tabela de log por evento, não dá pra
 # afirmar isso com confiança — por isso ficou de fora.
-
-
-def _formatar_tempo(minutos: int) -> str:
-    horas, resto = divmod(minutos, 60)
-    if not horas:
-        return f"{resto}min"
-    return f"{horas}h {resto}min" if resto else f"{horas}h"
 
 
 def _tempo_assistido(itens: list[dict]) -> int:

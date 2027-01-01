@@ -78,7 +78,11 @@ HELP_CATEGORIAS: dict[str, dict] = {
         "nota": (
             "XP de nível é ganho conversando no chat (a cada 5min) e "
             "ficando desmutado em calls de voz (a cada 15min válidos). "
-            "Cada nível novo paga flingers: quanto mais alto, mais paga."
+            "Cada nível novo paga flingers: quanto mais alto, mais paga.\n\n"
+            "Para ver o perfil de outra pessoa, escolha-a no campo `usuario` do `/perfil`.\n\n"
+            "Com o item **Background de perfil**, da `/loja`, você coloca uma imagem de fundo "
+            "no seu `/perfil`. Troque a imagem e a descrição em `/editarperfil`. "
+            "Com a lista do MAL/AniList vinculada (`/mal_entrar`), o perfil mostra um gráfico dela."
         ),
         "comandos": ["registrar", "perfil", "editarperfil", "topnivel"],
     },
@@ -96,7 +100,9 @@ HELP_CATEGORIAS: dict[str, dict] = {
         "nota": (
             "O bot monitora as listas dos usuários cadastrados com "
             "`/mal_entrar` e posta relatórios automáticos de atualizações "
-            "no canal configurado, além de um resumo mensal todo dia 1º. "
+            "no canal configurado, além de um resumo mensal todo dia 1º, que "
+            "premia o top 10 com flingers (1000 para o 1º, 100 para o 10º) e dá medalhas "
+            "no `/perfil` para o top 3 e para quem mais fez quests. "
             "Os estúdios dos animes novos também são buscados sozinhos "
             "na API do MAL, para alimentar o ranking de estúdios.\n\n"
             "Ao entrar, a conta do MAL/AniList fica **vinculada ao seu Discord**. "

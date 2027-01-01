@@ -401,6 +401,18 @@ def _ids_vistos(username: str) -> tuple[list[int], int, str | None]:
     return ids, len(rows), ultima
 
 
+def _ids_dropados(username: str, tipo: str) -> set[int]:
+    """Ids do MAL que o usuário dropou; tipo = 'anime' ou 'manga'. Bloqueante."""
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            f"SELECT item_id, snapshot FROM {TABLE} "
+            f"WHERE username IN ({SQL_GRAFIAS_DA_CONTA}) AND tipo = ?",
+            (username, username, tipo),
+        ).fetchall()
+    conn.close()
+    return {int(i) for i, snapshot in rows if str(i).isdecimal() and _status_do_snapshot(snapshot) == "dropped"}
+
+
 def _usuario_registrado(discord_id: int, guild_id: int) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
         row = conn.execute(
@@ -980,19 +992,21 @@ class AnimeUtils:
     async def sortear(self, ids: list[int], formato: str, min_eps: int, max_eps: int,
                       genero: str | None = None, inicio_data: int | None = None,
                       fim_data: int | None = None, excluir: list[int] | None = None,
-                      mods=None):
+                      mods=None, dropados: set[int] = frozenset()):
         """
         Retorna o anime sorteado ou None. `genero` é o valor do AniList (ex. "Action");
         `inicio_data`/`fim_data` são datas FuzzyDateInt (YYYYMMDD, exclusivas) já resolvidas
         pelo chamador a partir da década. Quando None, o filtro não é aplicado.
         `excluir` são mal_ids já oferecidos (reroll/pedidos): saem da busca, mas NÃO contam
         como "vistos" na checagem de prequel (rejeitar um anime não é ter assistido).
+        `dropados` são os que o usuário largou: continuam fora da busca (estão em `ids`), mas
+        também não contam como vistos, para não sair a sequência de algo que ele dropou.
         `mods` são os modificadores semanal/sazonal (cogs/utils/modificadores.py): aumentam o
         peso dos títulos que cumprem o gênero da semana / a década sazonal. None = sem eles.
         Nos formatos de FORMATOS_PRIORIDADE_UNICOS (OVA), a 1ª passada só aceita títulos
         únicos; se não houver nenhum, a 2ª passada aceita qualquer um.
         """
-        vistos = set(ids)
+        vistos = set(ids) - dropados
         base = {
             "ids": ids + (excluir or []),
             "format": formato,

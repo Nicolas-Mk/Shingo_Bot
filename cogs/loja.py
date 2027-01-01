@@ -4,6 +4,7 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
@@ -11,6 +12,7 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 
+from cogs.utils.perfil_utils import BotaoEnviarBackground
 from utils.erros import erros
 
 
@@ -21,19 +23,53 @@ DESCRICAO_MAX = 1000  # cabe no campo do embed (1024)
 MSG_ICONE_INVALIDO = "❌ Ícone inválido. Use um emoji (🎯) ou um emote do Discord (`<:nome:id>`)."
 POR_PAGINA_FOLHA = 10  # categorias só com itens (mostram descrição): menos por página para caber no embed
 
-# ── Item de sistema "Slot extra de quest" (criado sozinho em todos os servidores) ──
-# Compra única por usuário. Vale para anime E mangá. O efeito é automático: a compra grava uma
-# linha em quest_slots_extras, que os limites de quest leem (_max_quests / _max_quests_manga).
-# O item NÃO vai para o inventário (não há o que "usar").
+# ── Itens de sistema (criados sozinhos em todos os servidores) ──
+# Compra única por usuário, com efeito automático: a compra grava uma linha em `tabela` e o
+# item NÃO vai para o inventário (não há o que "usar").
 ESPECIAL_SLOT = "slot_quest"
-SLOT_NOME = "Slot extra de quest"
-SLOT_DESCRICAO = (
-    "Libera +1 slot de quest ativa, tanto para anime quanto para mangá "
-    "(quests pessoais e pedidos da guilda). Compra única por usuário; "
-    "o efeito é automático, não precisa usar."
-)
-SLOT_PRECO = 10000
-SLOT_ICONE = "🎟️"
+ESPECIAL_BACKGROUND = "background_perfil"
+
+
+@dataclass(frozen=True)
+class ItemSistema:
+    nome: str
+    descricao: str
+    preco: int
+    icone: str
+    tabela: str    # (discord_id, guild_id, comprado_em): quem já comprou
+    efeito: str    # mostrado depois da compra
+    resumo: str    # mostrado no inventário
+
+
+ITENS_SISTEMA = {
+    # Vale para anime E mangá: os limites de quest leem a tabela (_max_quests / _max_quests_manga)
+    ESPECIAL_SLOT: ItemSistema(
+        nome="Slot extra de quest",
+        descricao=(
+            "Libera +1 slot de quest ativa, tanto para anime quanto para mangá "
+            "(quests pessoais e pedidos da guilda). Compra única por usuário; "
+            "o efeito é automático, não precisa usar."
+        ),
+        preco=10000,
+        icone="🎟️",
+        tabela="quest_slots_extras",
+        efeito="+1 slot de quest ativo agora, para anime e mangá. Não precisa usar o item.",
+        resumo="+1 slot de quest ativo, para anime e mangá.",
+    ),
+    # A imagem é guardada na mesma linha (cogs/utils/perfil_utils.py)
+    ESPECIAL_BACKGROUND: ItemSistema(
+        nome="Background de perfil",
+        descricao=(
+            "Libera uma imagem de fundo personalizada no seu `/perfil`. Compra única por usuário: "
+            "depois de comprar, envie a imagem e troque quando quiser com `/editarperfil`."
+        ),
+        preco=1000,
+        icone="🖼️",
+        tabela="perfil_backgrounds",
+        efeito="Background liberado! Envie sua imagem no botão abaixo ou, quando quiser, com `/editarperfil`.",
+        resumo="Imagem de fundo no `/perfil`. Troque com `/editarperfil`.",
+    ),
+}
 
 # Quantidade já vendida de um item. Só conta compras (quantidade > 0);
 # os registros de "usar item" (quantidade = -1) NÃO devolvem estoque.
@@ -62,33 +98,30 @@ def _db():
         conn.close()
 
 
-def _garantir_item_slot(conn, guild_id: int) -> bool:
+def _garantir_itens_sistema(conn, guild_id: int) -> int:
     """
-    Cria o item "Slot extra de quest" no servidor se ele nunca existiu. Se um admin removeu
-    (ativo = 0), a linha continua lá e o item NÃO é recriado. Retorna True se criou.
+    Cria no servidor os itens de sistema que nunca existiram nele. Se um admin removeu
+    (ativo = 0), a linha continua lá e o item NÃO é recriado. Retorna quantos criou.
     """
-    existe = conn.execute(
-        "SELECT 1 FROM loja_itens WHERE guild_id = ? AND especial = ?",
-        (guild_id, ESPECIAL_SLOT),
-    ).fetchone()
-    if existe:
-        return False
-    conn.execute(
-        "INSERT OR IGNORE INTO loja_itens "
-        "(guild_id, categoria_id, nome, descricao, preco, estoque, icone, ativo, especial) "
-        "VALUES (?, NULL, ?, ?, ?, -1, ?, 1, ?)",
-        (guild_id, SLOT_NOME, SLOT_DESCRICAO, SLOT_PRECO, SLOT_ICONE, ESPECIAL_SLOT),
-    )
-    return True
-
-
-def _tem_slot_extra(user_id: int, guild_id: int) -> bool:
-    with _db() as conn:
-        row = conn.execute(
-            "SELECT 1 FROM quest_slots_extras WHERE discord_id = ? AND guild_id = ?",
-            (user_id, guild_id),
+    criados = 0
+    for especial, item in ITENS_SISTEMA.items():
+        existe = conn.execute(
+            "SELECT 1 FROM loja_itens WHERE guild_id = ? AND especial = ?", (guild_id, especial)
         ).fetchone()
-    return row is not None
+        if not existe:
+            criados += conn.execute(
+                "INSERT OR IGNORE INTO loja_itens "
+                "(guild_id, categoria_id, nome, descricao, preco, estoque, icone, ativo, especial) "
+                "VALUES (?, NULL, ?, ?, ?, -1, ?, 1, ?)",
+                (guild_id, item.nome, item.descricao, item.preco, item.icone, especial),
+            ).rowcount
+    return criados
+
+
+def _ja_comprou(conn, sistema: ItemSistema, user_id: int, guild_id: int) -> bool:
+    return conn.execute(
+        f"SELECT 1 FROM {sistema.tabela} WHERE discord_id = ? AND guild_id = ?", (user_id, guild_id)
+    ).fetchone() is not None
 
 
 def _mapa_categorias(conn, guild_id: int) -> dict[int, dict]:
@@ -202,16 +235,9 @@ def _comprar_db(guild_id: int, user_id: int, item_id: int):
         if not item:
             return None, "❌ Item não encontrado."
 
-        especial = item["especial"]
-
-        # Slot extra: compra única por usuário (vale para anime e mangá)
-        if especial == ESPECIAL_SLOT:
-            ja_tem = conn.execute(
-                "SELECT 1 FROM quest_slots_extras WHERE discord_id = ? AND guild_id = ?",
-                (user_id, guild_id),
-            ).fetchone()
-            if ja_tem:
-                return None, f"❌ Você já possui o **{item['nome']}**. A compra é única por usuário."
+        sistema = ITENS_SISTEMA.get(item["especial"])
+        if sistema and _ja_comprou(conn, sistema, user_id, guild_id):
+            return None, f"❌ Você já possui o **{item['nome']}**. A compra é única por usuário."
 
         custo = item["preco"]
         row = conn.execute(
@@ -234,10 +260,10 @@ def _comprar_db(guild_id: int, user_id: int, item_id: int):
             "UPDATE usuarios SET flingers = flingers - ? WHERE id = ? AND guild_id = ?",
             (custo, user_id, guild_id),
         )
-        if especial == ESPECIAL_SLOT:
-            # efeito automático: não vai para o inventário, só registra o slot
+        if sistema:
+            # efeito automático: não vai para o inventário, só registra a compra
             conn.execute(
-                "INSERT INTO quest_slots_extras (discord_id, guild_id, comprado_em) VALUES (?, ?, ?)",
+                f"INSERT INTO {sistema.tabela} (discord_id, guild_id, comprado_em) VALUES (?, ?, ?)",
                 (user_id, guild_id, agora),
             )
         else:
@@ -248,17 +274,18 @@ def _comprar_db(guild_id: int, user_id: int, item_id: int):
         return dict(item), None
 
 
-def _embed_compra(item: dict) -> discord.Embed:
+def _resposta_compra(item: dict) -> dict:
+    """Argumentos da mensagem de confirmação."""
     embed = discord.Embed(title="✅ Compra realizada!", color=discord.Color.green())
     embed.add_field(name="Item", value=item["nome"], inline=True)
     embed.add_field(name="Total pago", value=f"{item['preco']} 💵", inline=True)
-    if item.get("especial") == ESPECIAL_SLOT:
-        embed.add_field(
-            name="Efeito",
-            value="+1 slot de quest ativo agora, para anime e mangá. Não precisa usar o item.",
-            inline=False,
-        )
-    return embed
+    resposta = {"embed": embed, "ephemeral": True}
+    sistema = ITENS_SISTEMA.get(item.get("especial"))
+    if sistema:
+        embed.add_field(name="Efeito", value=sistema.efeito, inline=False)
+    if item.get("especial") == ESPECIAL_BACKGROUND:
+        resposta["view"] = discord.ui.View(timeout=600).add_item(BotaoEnviarBackground())
+    return resposta
 
 
 def _remover_categoria(conn, cat_id: int) -> tuple[int, int]:
@@ -537,6 +564,10 @@ class ItemView(discord.ui.View):
                 WHERE i.id = ? AND i.guild_id = ? AND i.ativo = 1
             """, (self.item_id, self.guild_id)).fetchone()
             mapa = _mapa_categorias(conn, self.guild_id)
+            # item de compra única que o usuário já tem: botão de comprar fica desativado
+            sistema = ITENS_SISTEMA.get(item["especial"]) if item else None
+            ja_tem = bool(sistema and self.user_id is not None
+                          and _ja_comprou(conn, sistema, self.user_id, self.guild_id))
 
         if not item or (item["categoria_id"] is not None and item["categoria_id"] not in mapa):
             self.valido = False
@@ -544,12 +575,6 @@ class ItemView(discord.ui.View):
         self.valido = True
 
         esgotado = item["estoque"] != -1 and item["estoque"] - item["vendidos"] <= 0
-        # item de compra única que o usuário já tem (slot extra): botão fica desativado
-        ja_tem = (
-            item["especial"] == ESPECIAL_SLOT
-            and self.user_id is not None
-            and _tem_slot_extra(self.user_id, self.guild_id)
-        )
         caminho = _caminho(mapa, item["categoria_id"]) or "Raiz da loja"
 
         self.embed = discord.Embed(
@@ -572,6 +597,8 @@ class ItemView(discord.ui.View):
         )
         comprar.callback = self._comprar
         self.add_item(comprar)
+        if ja_tem and item["especial"] == ESPECIAL_BACKGROUND:
+            self.add_item(BotaoEnviarBackground())
 
         voltar = discord.ui.Button(label="Voltar", emoji="⬅️", style=discord.ButtonStyle.secondary)
         voltar.callback = self._voltar
@@ -587,9 +614,9 @@ class ItemView(discord.ui.View):
         self._montar()  # atualiza o estoque exibido (e o botão, se o item for de compra única)
         if self.valido:
             await interaction.response.edit_message(embeds=self.embeds, view=self)
-            await interaction.followup.send(embed=_embed_compra(item), ephemeral=True)
+            await interaction.followup.send(**_resposta_compra(item))
         else:
-            await interaction.response.send_message(embed=_embed_compra(item), ephemeral=True)
+            await interaction.response.send_message(**_resposta_compra(item))
         print(f"[Loja] {interaction.user} comprou '{item['nome']}' na guild {self.guild_id}.")
 
     async def _voltar(self, interaction: discord.Interaction):
@@ -623,26 +650,23 @@ class LojaCog(commands.Cog):
         self.bot = bot
 
     # ──────────────────────────────────────────
-    #  Item de sistema: criado em todos os servidores
+    #  Itens de sistema: criados em todos os servidores
     # ──────────────────────────────────────────
 
-    def _garantir_slot_em(self, guild_ids: list[int]):
-        criados = 0
+    def _garantir_itens_em(self, guild_ids: list[int]):
         with _db() as conn:
-            for gid in guild_ids:
-                if _garantir_item_slot(conn, gid):
-                    criados += 1
+            criados = sum(_garantir_itens_sistema(conn, gid) for gid in guild_ids)
         if criados:
-            print(f"[Loja] Item '{SLOT_NOME}' criado em {criados} servidor(es).")
+            print(f"[Loja] {criados} item(ns) de sistema criado(s).")
 
     @commands.Cog.listener()
     async def on_ready(self):
         # on_ready pode disparar mais de uma vez; a função é idempotente.
-        self._garantir_slot_em([g.id for g in self.bot.guilds])
+        self._garantir_itens_em([g.id for g in self.bot.guilds])
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild):
-        self._garantir_slot_em([guild.id])
+        self._garantir_itens_em([guild.id])
 
     # ──────────────────────────────────────────
     #  Comandos — admin: categorias
@@ -1035,7 +1059,7 @@ class LojaCog(commands.Cog):
         if erro:
             await interaction.response.send_message(erro, ephemeral=True)
             return
-        await interaction.response.send_message(embed=_embed_compra(dados), ephemeral=True)
+        await interaction.response.send_message(**_resposta_compra(dados))
         print(f"[Loja] {interaction.user} comprou '{dados['nome']}' na guild {interaction.guild_id}.")
 
     @app_commands.command(name="usar_item", description="Usa um item do seu inventário.")
@@ -1087,22 +1111,18 @@ class LojaCog(commands.Cog):
                 HAVING SUM(c.quantidade) > 0
                 ORDER BY i.nome
             """, (interaction.user.id, interaction.guild_id)).fetchall()
+            permanentes = [s for s in ITENS_SISTEMA.values()
+                           if _ja_comprou(conn, s, interaction.user.id, interaction.guild_id)]
 
-        tem_slot = _tem_slot_extra(interaction.user.id, interaction.guild_id)
-
-        if not itens and not tem_slot:
+        if not itens and not permanentes:
             await interaction.response.send_message("🎒 Seu inventário está vazio.", ephemeral=True)
             return
 
         embed = discord.Embed(title=f"🎒 Inventário de {interaction.user.display_name}", color=COR)
         embed.set_footer(text="Use /usar_item para usar um item.")
-        if tem_slot:
-            embed.add_field(
-                name=f"{SLOT_ICONE} {SLOT_NOME} (permanente)",
-                value="+1 slot de quest ativo, para anime e mangá.",
-                inline=False,
-            )
-        visiveis = itens[:24 if tem_slot else 25]
+        for s in permanentes:
+            embed.add_field(name=f"{s.icone} {s.nome} (permanente)", value=s.resumo, inline=False)
+        visiveis = itens[:25 - len(permanentes)]
         for n, r in enumerate(visiveis):
             caminho = _caminho(mapa, r["categoria_id"])
             nome = f"{_nome_exibido(r['icone'], r['nome'])} (x{r['qtd']})"[:256]

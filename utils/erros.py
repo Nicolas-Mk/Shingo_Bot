@@ -117,7 +117,7 @@ def classificar(erro: BaseException) -> Categoria:
 # ──────────────────────────────────────────────
 
 _PARAMETRO_SECRETO = re.compile(r"(?i)\b(appid|api_?key|key|token|client_id|client_secret|secret)=[^&\s'\")]+")
-_NOME_SECRETO = re.compile(r"(?i)TOKEN|SECRET|PASSWORD|API|KEY|CLIENT_ID")
+_NOME_SECRETO = re.compile(r"(?i)TOKEN|SECRET|CHAVE|PASSWORD|API|KEY|CLIENT_ID")
 _TOKEN_WEBHOOK = re.compile(r"(/webhooks/\d+/)[\w\-.]+")
 
 

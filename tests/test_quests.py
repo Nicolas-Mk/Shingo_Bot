@@ -174,8 +174,8 @@ class QuestsBase:
     async def _pedir(self, i):
         self.sorteados = getattr(self, "sorteados", 100)
 
-        async def sortear(*_, **__):
-            self.sorteados += 1; return titulo(self.sorteados, self.tipo)
+        async def sortear(*_, **k):
+            self.dropados = k["dropados"]; self.sorteados += 1; return titulo(self.sorteados, self.tipo)
         Cog = classe_com(self.m, f"quest_{self.tipo}"); cog = novo_cog(Cog, _sortear=sortear, util=util())
         self.trocar(self.m, "obter_modificadores", lambda g: None)
         sql("INSERT OR IGNORE INTO mal_usuarios (guild_id, username, discord) VALUES (?, 'conta', ?)", GUILD, ANA)
@@ -193,7 +193,8 @@ class QuestsBase:
         self.assertIn("Nada foi cobrado", i.texto)
 
     async def test_pedido_e_reroll(self):
-        self.jogador(flingers=1000); view = await self._pedir(Interacao())
+        self.jogador(flingers=1000); na_lista(self.tipo, 77, "dropped"); view = await self._pedir(Interacao())
+        self.assertEqual(self.dropados, {77}); self.dropados = None      # o reroll tem de mandar de novo
         saldo = 1000 - self.m.CUSTO_FILTRO_GENERO; self.assertEqual(self.carteira(), saldo)
         oferta = lambda: sql(f"SELECT mal_id, titulo FROM {self.tabela} WHERE id = ?", view.quest_id)  # noqa: E731
         antes = oferta()
@@ -201,7 +202,28 @@ class QuestsBase:
         self.assertEqual((self.carteira(), oferta(), view.rerolls, view.ocupado), (saldo, antes, 0, False))
         await view._cb_reroll(Interacao())
         self.assertEqual((self.carteira(), view.rerolls), (saldo - self.m.CUSTOS_REROLL[0], 1))
+        self.assertEqual(self.dropados, {77})
         self.assertNotEqual(oferta(), antes)
+
+
+    async def test_nao_sorteia_sequencia_do_que_foi_dropado(self):
+        from cogs.utils.anime_utils import AnimeUtils, _ids_dropados, _ids_vistos
+        from cogs.utils.manga_utils import MangaUtils, _ids_lidos
+        Util, ler = (AnimeUtils, _ids_vistos) if self.tipo == "anime" else (MangaUtils, _ids_lidos)
+        sequencia = titulo(2, self.tipo, relations={"edges": [
+            {"relationType": "PREQUEL", "node": {"type": self.tipo.upper(), "idMal": 1}}]})
+        buscas = []
+
+        async def consulta(variaveis):
+            buscas.append(variaveis["ids"]); return {"media": [sequencia], "pageInfo": {"hasNextPage": False}}
+        util_ = Util(None); util_.consulta = consulta
+        for status, sai in (("completed", 2), ("dropped", None)):
+            with self.subTest(status):
+                na_lista(self.tipo, 1, status)
+                sorteado = await util_.sortear(ler("conta")[0], sequencia["format"], 1, 50,
+                                               dropados=_ids_dropados("conta", self.tipo))
+                self.assertEqual(sorteado and sorteado["idMal"], sai)
+                self.assertEqual(buscas[-1], [1])      # o próprio dropado continua fora da busca
 
 
 class TestQuestsAnime(QuestsBase, TesteBot):

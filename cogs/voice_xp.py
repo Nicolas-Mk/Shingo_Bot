@@ -93,9 +93,11 @@ class VoiceXPCog(commands.Cog):
             canal = self._canal_levelup(member.guild)
             if canal is None:
                 return
+            ping_ativo = modulo_ativo(member.guild.id, "levelup_ping")
+            referencia = member.mention if ping_ativo else f"**{member.display_name}**"
             for nivel in niveis:
                 await canal.send(
-                    f"🎉 Parabéns, {member.mention}, você subiu para o nível {nivel} de fracasso! 💀"
+                    f"🎉 Parabéns, {referencia}, você subiu para o nível {nivel} de fracasso! 💀"
                 )
         except Exception as e:
             erros.registrar(e, "Erro ao avisar level up de call (o XP já foi salvo)",

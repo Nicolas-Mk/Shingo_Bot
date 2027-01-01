@@ -50,6 +50,7 @@ from cogs.utils.anime_utils import (
     _embed_quest,
     _fmt_data,
     _fmt_venc,
+    _ids_dropados,
     _ids_vistos,
     _mal_registrado_no_servidor,
     _max_quests,
@@ -748,6 +749,7 @@ class QuestView(discord.ui.LayoutView):
                     self.ctx["genero"], self.ctx["decada"],
                     excluir=self.ctx["oferecidos"],
                     mods=self.ctx.get("mods"),
+                    dropados=self.ctx["dropados"],
                 )
             except Exception as e:
                 erros.registrar(e, "Erro AniList (reroll)")
@@ -991,13 +993,14 @@ class QuestCog(commands.Cog):
     # ---- Sorteio com década ----
     async def _sortear(self, ids: list[int], formato: str, min_eps: int, max_eps: int,
                        genero: str | None = None, decada: str | None = None,
-                       excluir: list[int] | None = None, mods=None):
+                       excluir: list[int] | None = None, mods=None, dropados: set[int] = frozenset()):
         """Traduz a chave da década (DECADAS) em datas e chama o sorteio do AniList."""
         inicio = fim = None
         if decada:
             _, inicio, fim = DECADAS[decada]
         return await self.util.sortear(
-            ids, formato, min_eps, max_eps, genero, inicio, fim, excluir=excluir, mods=mods
+            ids, formato, min_eps, max_eps, genero, inicio, fim, excluir=excluir, mods=mods,
+            dropados=dropados,
         )
 
     # ---- Duo ----
@@ -1169,6 +1172,7 @@ class QuestCog(commands.Cog):
         await interaction.response.defer()
 
         ids, total_lista, ultima = await asyncio.to_thread(_ids_vistos, usuario)
+        dropados = await asyncio.to_thread(_ids_dropados, usuario, "anime")
         if total_lista == 0:
             await interaction.followup.send(
                 f"❌ Não encontrei a lista de **{usuario}** no banco. "
@@ -1193,6 +1197,7 @@ class QuestCog(commands.Cog):
                 decada.value if decada else None,
                 excluir=ativos,
                 mods=mods,
+                dropados=dropados,
             )
         except Exception as e:
             erros.registrar(e, "Erro AniList")
@@ -1244,6 +1249,7 @@ class QuestCog(commands.Cog):
                 "genero": genero.value if genero else None,
                 "decada": decada.value if decada else None,
                 "ids": ids,
+                "dropados": dropados,
                 "ultima": ultima,
                 "filtros": filtros,
                 "custo_filtros": custo,

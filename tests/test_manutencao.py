@@ -21,7 +21,7 @@ class TestManutencao(TesteBot):
 
     def mensagens(self, guild, n):
         for i in range(n):
-            sql("INSERT INTO mensagens (usuario_id, mensagem, guild_id) VALUES (1, ?, ?)", f"m{i}", guild)
+            sql("INSERT INTO mensagens (mensagem, guild_id) VALUES (?, ?)", f"m{i}", guild)
 
     def restam(self, guild):
         return [r[0] for r in sql("SELECT mensagem FROM mensagens WHERE guild_id = ? ORDER BY id", guild)]

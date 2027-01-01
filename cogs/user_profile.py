@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import time
 from contextlib import closing
@@ -8,13 +9,13 @@ from discord.ext import commands
 
 from database.db_manager import UserManager
 from cogs.config_cog import modulo_ativo
+from cogs.utils.perfil_utils import montar_card, trocar_background
 from utils.niveis import somar_xp
-from utils.ui_v2 import criar_aviso, formatar_nome, separador
+from utils.ui_v2 import criar_aviso, formatar_nome
 from utils.ranking_view import RankingView
 
 DB_PATH = "usuarios.db"
 
-# O Discord aceita no máximo 4000 caracteres somando todos os textos de uma mensagem V2.
 DESCRICAO_MAX = 1000
 
 XP_POR_MENSAGEM = 5
@@ -43,7 +44,7 @@ class TopNivelView(RankingView):
                 SELECT nome, discriminator, nivel, xp
                 FROM usuarios
                 WHERE guild_id = ?
-                ORDER BY nivel DESC, xp DESC
+                ORDER BY nivel DESC, xp DESC, id
                 LIMIT ? OFFSET ?
                 """,
                 (self.guild_id, self.POR_PAGINA, self.pagina * self.POR_PAGINA),
@@ -123,102 +124,65 @@ class UserProfileCog(commands.Cog):
                 f"🎉 Parabéns, {referencia}, você subiu para o nível {nivel} de fracasso! 💀"
             )
 
-    @app_commands.command(name="perfil", description="Ver seu perfil de registro")
-    async def perfil(self, interaction: discord.Interaction):
-        user = interaction.user
-        guild_id = interaction.guild_id
-
-        with sqlite3.connect(DB_PATH) as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                SELECT nome, discriminator, data_registro, descricao, xp, nivel, flingers, banco
-                FROM usuarios
-                WHERE id = ? AND guild_id = ?
-                """,
-                (user.id, guild_id),
-            )
-            dados = c.fetchone()
-
-        if not dados:
+    @app_commands.command(name="perfil", description="Veja o seu perfil ou o de outra pessoa")
+    @app_commands.describe(usuario="De quem é o perfil (vazio = o seu)")
+    async def perfil(self, interaction: discord.Interaction, usuario: discord.Member | None = None):
+        await interaction.response.defer()
+        alvo = usuario or interaction.user
+        card = await montar_card(alvo, interaction.guild_id)
+        if card is None:
+            texto = (f"{alvo.mention}, você ainda não está registrado.\nUse `/registrar` para se cadastrar."
+                     if alvo.id == interaction.user.id else f"{alvo.mention} ainda não está registrado neste servidor.")
             view = criar_aviso(
                 "Perfil não encontrado",
-                f"{user.mention}, você ainda não está registrado.\nUse `/registrar` para se cadastrar.",
+                texto,
                 discord.Colour.orange(),
             )
-            await interaction.response.send_message(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
+            await interaction.followup.send(view=view, allowed_mentions=discord.AllowedMentions.none())
             return
+        await interaction.followup.send(file=card)
 
-        nome, discriminator, data_registro, descricao, xp, nivel, flingers, banco = dados
-        total = flingers + banco
-
-        # descrições salvas antes do limite existir podem ser longas demais para exibir
-        if descricao and len(descricao) > DESCRICAO_MAX:
-            descricao = descricao[:DESCRICAO_MAX - 1] + "…"
-
-        container = discord.ui.Container(accent_colour=discord.Colour.blue())
-
-        container.add_item(
-            discord.ui.Section(
-                discord.ui.TextDisplay(f"## {formatar_nome(nome, discriminator)}"),
-                discord.ui.TextDisplay(f"-# Registrado em {data_registro}"),
-                accessory=discord.ui.Thumbnail(user.display_avatar.url),
-            )
-        )
-        container.add_item(separador())
-
-        container.add_item(
-            discord.ui.TextDisplay(f"**Descrição**\n{descricao or 'Sem descrição definida.'}")
-        )
-        container.add_item(separador())
-
-        container.add_item(discord.ui.TextDisplay(f"**Progresso**\nNível {nivel}\n-# {xp} XP"))
-        container.add_item(separador(visivel=False))
-
-        container.add_item(
-            discord.ui.TextDisplay(
-                f"**Economia**\n"
-                f"Total: {total}\n"
-                f"-# Carteira: {flingers}  ·  Banco: {banco}"
-            )
-        )
-
-        view = discord.ui.LayoutView(timeout=None)
-        view.add_item(container)
-        await interaction.response.send_message(view=view)
-
-    @app_commands.command(name="editarperfil", description="Edite a descrição do seu perfil")
-    @app_commands.describe(descricao=f"Sua nova descrição (até {DESCRICAO_MAX} caracteres)")
+    @app_commands.command(name="editarperfil", description="Edite a descrição e o background do seu perfil")
+    @app_commands.describe(
+        descricao=f"Sua nova descrição (até {DESCRICAO_MAX} caracteres)",
+        background="Imagem de fundo (precisa do item Background de perfil, da loja)",
+    )
     async def editarperfil(
         self,
         interaction: discord.Interaction,
-        descricao: app_commands.Range[str, 1, DESCRICAO_MAX],
+        descricao: app_commands.Range[str, 1, DESCRICAO_MAX] | None = None,
+        background: discord.Attachment | None = None,
     ):
-        with sqlite3.connect(DB_PATH) as conn:
-            c = conn.cursor()
-            c.execute(
-                "UPDATE usuarios SET descricao = ? WHERE id = ? AND guild_id = ?",
-                (descricao, interaction.user.id, interaction.guild_id),
-            )
-            conn.commit()
-            atualizado = c.rowcount > 0
+        await interaction.response.defer(ephemeral=True)
+        if descricao is None and background is None:
+            await interaction.followup.send("⚠️ Informe a descrição, o background ou os dois.", ephemeral=True)
+            return
 
-        if atualizado:
-            view = criar_aviso(
-                "Descrição atualizada",
-                f"Sua nova descrição:\n{descricao}",
-                discord.Colour.green(),
-            )
-        else:
+        if descricao is not None:
+            await asyncio.to_thread(self._salvar_descricao, interaction.user.id, interaction.guild_id, descricao)
+        erro = None
+        if background is not None:
+            erro = await trocar_background(interaction.user.id, interaction.guild_id, background)
+
+        card = await montar_card(interaction.user, interaction.guild_id)
+        if card is None:
             view = criar_aviso(
                 "Perfil não encontrado",
                 "Você ainda não está registrado. Use `/registrar` para se cadastrar.",
                 discord.Colour.orange(),
             )
+            await interaction.followup.send(view=view, ephemeral=True)
+        elif erro and descricao is None:
+            await interaction.followup.send(erro, ephemeral=True)
+        else:
+            texto = f"✅ Descrição atualizada.\n{erro}" if erro else "✅ Perfil atualizado:"
+            await interaction.followup.send(texto, file=card, ephemeral=True)
 
-        await interaction.response.send_message(view=view, ephemeral=True)
+    @staticmethod
+    def _salvar_descricao(user_id: int, guild_id: int, descricao: str):
+        with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+            conn.execute("UPDATE usuarios SET descricao = ? WHERE id = ? AND guild_id = ?",
+                         (descricao, user_id, guild_id))
 
     @app_commands.command(name="topnivel", description="Veja os usuários com mais nível e XP")
     async def topnivel(self, interaction: discord.Interaction):

@@ -31,6 +31,7 @@ from discord.ext import commands
 from discord import app_commands
 
 from cogs.config_cog import modulo_ativo
+from utils.cripto import ChaveAusente, conferir_chave, criptografar, descriptografar
 from utils.erros import erros
 
 
@@ -291,11 +292,28 @@ class MarkovCog(commands.Cog):
                     "SELECT mensagem FROM mensagens WHERE guild_id = ? ORDER BY id DESC LIMIT ?",
                     (guild_id, HISTORICO_LIMITE),
                 ).fetchall()
-            textos = [r[0] for r in rows if r[0]]
+            textos = [t for t in (descriptografar(r[0]) for r in rows) if t]
+            if len(textos) < len(rows):
+                print(f"[Markov] Guild {guild_id}: {len(rows) - len(textos)} mensagens ignoradas "
+                      "(gravadas com outra chave).")
             modelo.treinar_lote(textos)
             print(f"[Markov] Guild {guild_id}: {len(textos)} mensagens carregadas.")
         except Exception as e:
             erros.registrar(e, "Erro ao carregar historico")
+
+    async def cog_load(self):
+        try:
+            conferir_chave()
+        except ChaveAusente as e:
+            erros.registrar(e, "Mensagens novas não serão guardadas para o Markov")
+
+    @staticmethod
+    def _gravar(conn: sqlite3.Connection, guild_id: int, texto: str, data_envio: str):
+        """Só o texto, criptografado: autor e canal não são guardados."""
+        conn.execute(
+            "INSERT INTO mensagens (guild_id, mensagem, data_envio) VALUES (?, ?, ?)",
+            (guild_id, criptografar(texto), data_envio),
+        )
 
     def _salvar(self, message: discord.Message):
         texto = message.content.strip()
@@ -303,11 +321,10 @@ class MarkovCog(commands.Cog):
             return
         try:
             with sqlite3.connect("usuarios.db") as conn:
-                conn.execute(
-                    "INSERT INTO mensagens (usuario_id, mensagem, canal, data_envio, guild_id) VALUES (?, ?, ?, datetime('now'), ?)",
-                    (message.author.id, texto, str(message.channel), message.guild.id),
-                )
-                conn.commit()
+                self._gravar(conn, message.guild.id, texto,
+                             message.created_at.strftime("%Y-%m-%d %H:%M:%S"))
+        except ChaveAusente:
+            pass   # já avisado ao carregar o cog; nunca gravar o texto aberto
         except Exception as e:
             erros.registrar(e, "Erro ao salvar mensagem")
 
@@ -423,11 +440,8 @@ class MarkovCog(commands.Cog):
             # Persiste no banco para sobreviver ao restart
             try:
                 with sqlite3.connect("usuarios.db") as conn:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO mensagens (usuario_id, mensagem, canal, data_envio, guild_id) VALUES (?, ?, ?, ?, ?)",
-                        (msg.author.id, texto, str(canal), msg.created_at.strftime("%Y-%m-%d %H:%M:%S"), interaction.guild_id),
-                    )
-                    conn.commit()
+                    self._gravar(conn, interaction.guild_id, texto,
+                                 msg.created_at.strftime("%Y-%m-%d %H:%M:%S"))
             except Exception as e:
                 erros.registrar(e, "ao salvar uma mensagem do treino")
             contagem += 1

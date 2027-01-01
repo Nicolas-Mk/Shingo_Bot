@@ -23,16 +23,19 @@ Este arquivo é um mapa: diz onde cada coisa fica e o que não dá para perceber
 
 ## Estrutura
 
-`main.py` roda as migrations, carrega 26 cogs com `add_cog` em `setup_hook` (cog novo precisa ser registrado ali), sincroniza os comandos e instala o tratador de erros. Segredos no `.env`: `DISCORD_TOKEN`, `MAL_CLIENT_ID`, `GIPHY_API_KEY`, `WEATHER_API_KEY`.
+`main.py` roda as migrations, carrega 26 cogs com `add_cog` em `setup_hook` (cog novo precisa ser registrado ali), sincroniza os comandos e instala o tratador de erros. Segredos no `.env`: `DISCORD_TOKEN`, `MAL_CLIENT_ID`, `GIPHY_API_KEY`, `WEATHER_API_KEY`, `CHAVE_MENSAGENS` (criptografia; perder ou trocar a chave torna ilegíveis as mensagens já guardadas). Bibliotecas além do discord.py incluem `cryptography`.
 
 ### Geral
 | Arquivo | Conteúdo |
 |---|---|
 | `cogs/config_cog.py` | `/config_canal`, `/modulo`. `get_config`/`set_config` (tabela `guild_config`, só inteiros), `modulo_ativo` (sem registro = ligado). Listas `CANAIS_VALIDOS` e `MODULOS_VALIDOS` |
 | `cogs/economy.py` | Saldo, banco, roubo, trabalho, gerador (desafio de digitação). `transacao()` para operações de dinheiro |
-| `cogs/loja.py` | Loja, categorias em árvore, inventário, transferência. Item com `especial = ESPECIAL_SLOT` dá +1 quest ativa (`quest_slots_extras`). Ícones validados por `_parece_emoji` |
+| `cogs/loja.py` | Loja, categorias em árvore, inventário, transferência. Itens de sistema (`ITENS_SISTEMA`) são criados em todos os servidores, com compra única e efeito automático: slot de quest (`quest_slots_extras`) e background do perfil (`perfil_backgrounds`). Ícones validados por `_parece_emoji` |
 | `cogs/games.py` + `views/blackjack_view.py`, `views/jankenpon_view.py` | Jogos: o cog guarda cooldowns e partidas; as views têm regras e dinheiro |
 | `cogs/user_profile.py`, `cogs/voice_xp.py` | Registro, perfil, XP por mensagem e por call. O tempo de call em andamento é salvo em `call_sessoes` a cada minuto e retomado no `on_ready` |
+| `cogs/utils/perfil_utils.py` | `/perfil` em imagem, com fontes reserva para emoji e japonês/coreano, e envio do background |
+| `cogs/utils/radar_utils.py` | Gráfico hexagonal do `/perfil`, com os números da lista vinculada (`ler_lista`). Escala fixa (`CHEIO_*`, `FAIXA_*`), não comparada com os outros |
+| `cogs/utils/badges_utils.py` | Badges do perfil (`BADGES`, `conceder`, tabela `perfil_badges`) |
 | `utils/niveis.py` | Regra única de XP: custo de cada nível, recompensa em flingers e `somar_xp` (todo ganho de XP passa por aqui) |
 | `cogs/utility.py` | Clima, `/anonimo`, `/lupagom`, call cheia, links do X |
 | `cogs/manutencao.py` | Uma vez por dia: cópia do banco em `Documents/backup` (guarda `COPIAS_GUARDADAS`) e, só com a cópia pronta, limpeza de `mensagens` (ficam as `HISTORICO_LIMITE` mais recentes por servidor, que é o que o Markov lê) |
@@ -45,9 +48,9 @@ Este arquivo é um mapa: diz onde cada coisa fica e o que não dá para perceber
 | `database/mal_repo.py` | Todo o acesso às tabelas `mal_*` do acompanhamento (usuários, avatares, capas, filtros, fila, snapshots, progresso). Outros cogs importam daqui, não do tracker |
 | `views/mal_views.py` | Telas dos comandos `/mal_*` |
 | `utils/mal_comum.py` | Fontes (MAL/AniList), status, rótulos e fuso `BRASILIA` |
-| `cogs/mal_visual.py` | Toda a geração de imagem dos cards (Pillow) |
+| `cogs/mal_visual.py` | Toda a geração de imagem dos cards (Pillow); o do perfil fica em `perfil_utils.py` |
 | `cogs/mal_easter_eggs.py` | Reações especiais. Novo: subclasse de `EasterEgg` + `EASTER_EGGS_REGISTRADOS` |
-| `cogs/mal_mensal.py`, `cogs/resumo_mes.py` | Ranking mensal automático e resumo individual, ambos sobre `mal_progresso_historico`. O resumo também compara notas com as dos outros do servidor (`MIN_OUTRAS_NOTAS`) |
+| `cogs/mal_mensal.py`, `cogs/resumo_mes.py` | Ranking mensal automático e resumo individual, ambos sobre `mal_progresso_historico`. O resumo também compara notas com as dos outros do servidor (`MIN_OUTRAS_NOTAS`). Na pontuação, mangá sem volume no mês conta pelos capítulos (`CAPITULOS_POR_VOLUME`) e novels têm peso próprio (`PESOS_POR_FORMATO`). Só o loop automático premia (`premiar_mes`): flingers para o top 10 e badges, uma vez por mês em cada servidor (`mal_mensal_premios`) |
 | `cogs/utils/titulos_utils.py` | `obter_titulos`: títulos dos rankings, com cache em `mal_titulos`. Buscar 50 títulos no MAL leva ~13 s, então os novos vêm do AniList em lote e são trocados pelos do MAL em segundo plano |
 | `cogs/mal_lookup.py`, `mal_top_anime.py`, `mal_top_manga.py`, `mal_estudios_cog.py` | Busca de títulos e rankings do servidor |
 
@@ -68,6 +71,7 @@ Anime e mangá têm tabelas espelhadas. As raids já têm base única; nas quest
 
 ### Apoio
 - `utils/erros.py`: tratamento central de erros. `utils/banco.py`: `gravar_com_retentativa`.
+- `utils/cripto.py`: criptografa o texto da tabela `mensagens`, que não guarda autor nem canal. Nunca gravar esse texto aberto.
 - `utils/ui_v2.py`, `utils/ranking_view.py`: componentes visuais reutilizáveis.
 - `database/user_manager.py`: `UserManager` (registro e `adicionar_flingers`), importado via `database/db_manager.py`.
 
@@ -96,6 +100,7 @@ Cuidados:
 ## Estados
 
 - **Quest** (`anime_quests`, `manga_quests`): `oferecida` → `aceita` → `completa` | `vencida` | `abandonada`; ou `recusada`/`expirada` sem aceite. `origem`: `pessoal`, `guilda`, `roleta` (só esta não ocupa vaga).
+- **Sorteio de quest**: sequência só sai se o usuário tem o prequel na lista; `dropped` e "planejo" não contam como vistos.
 - **Pagamento de quest**: exige `completed` no snapshot, atualizado depois do aceite e dentro do prazo. `dropped` abandona a quest.
 - **Pedido**: `aberto` → `aceito` | `expirado`. Um aberto por servidor. Aceitar cria uma quest com origem `guilda`.
 - **Raid**: a pool do ciclo recebe sugestões e votos; no fim, o mais votado vira raid `aberta` (inscrições) → `encerrada`. Quem se inscreveu ainda recebe depois disso. Não ocupa vaga de quest.
@@ -108,6 +113,7 @@ Cuidados:
 - `usuarios` tem chave (`id`, `guild_id`): saldo, banco, XP e nível são por servidor. `flingers` é a carteira. `xp` é só o que sobrou dentro do nível; o acumulado é `xp_total`.
 - `mal_usuarios` liga conta do MAL/AniList (`fonte`) ao Discord (`discord`) em cada servidor. O limite é uma conta por pessoa em cada servidor (checado em `salvar_usuario` e `trocar_dono`), mas há cadastros antigos com duas: o código deve aceitar os dois casos.
 - `mal_snapshots`, `mal_progresso_mensal`, `mal_progresso_historico` e `mal_sync_estado` são por `username` + `tipo` (`anime`/`manga`), sem servidor.
+- `mal_manga_info.formato` guarda o formato com os nomes do MAL (`manga`, `manhwa`, `light_novel`...), gravado pelo tracker a cada ciclo; `NULL` = desconhecido. `scripts/preencher_formatos.py` preenche os antigos pelo AniList.
 - Mudança de esquema: novo `migrations/V0NN__descricao.py` com `upgrade(conn)`, número em sequência. Roda sozinho ao iniciar. Nunca editar migration já aplicada.
 
 ## Padrões a seguir

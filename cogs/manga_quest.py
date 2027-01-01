@@ -42,6 +42,7 @@ from cogs.utils.anime_utils import (
     _mal_registrado_no_servidor,
     _resolver_conta,
     _rodape_quest,
+    _ids_dropados,
     _status_do_snapshot,
     _usuario_registrado,
 )
@@ -695,6 +696,7 @@ class MangaQuestView(discord.ui.LayoutView):
                     self.ctx["genero"], self.ctx["decada"],
                     excluir=self.ctx["oferecidos"],
                     mods=self.ctx.get("mods"),
+                    dropados=self.ctx["dropados"],
                 )
             except Exception as e:
                 erros.registrar(e, "Erro AniList (reroll)")
@@ -899,12 +901,13 @@ class MangaQuestCog(commands.Cog):
     # ---- Sorteio com década ----
     async def _sortear(self, ids: list[int], formato: str, min_vols: int, max_vols: int,
                        genero: str | None = None, decada: str | None = None,
-                       excluir: list[int] | None = None, mods=None):
+                       excluir: list[int] | None = None, mods=None, dropados: set[int] = frozenset()):
         inicio = fim = None
         if decada:
             _, inicio, fim = DECADAS[decada]
         return await self.util.sortear(
-            ids, formato, min_vols, max_vols, genero, inicio, fim, excluir=excluir, mods=mods
+            ids, formato, min_vols, max_vols, genero, inicio, fim, excluir=excluir, mods=mods,
+            dropados=dropados,
         )
 
     # ---- Autocomplete ----
@@ -1036,6 +1039,7 @@ class MangaQuestCog(commands.Cog):
         await interaction.response.defer()
 
         ids, total_lista, ultima = await asyncio.to_thread(_ids_lidos, usuario)
+        dropados = await asyncio.to_thread(_ids_dropados, usuario, "manga")
         if total_lista == 0:
             await interaction.followup.send(
                 f"❌ Não encontrei a lista de mangás de **{usuario}** no banco. "
@@ -1060,6 +1064,7 @@ class MangaQuestCog(commands.Cog):
                 decada.value if decada else None,
                 excluir=ativos,
                 mods=mods,
+                dropados=dropados,
             )
         except Exception as e:
             erros.registrar(e, "Erro AniList")
@@ -1111,6 +1116,7 @@ class MangaQuestCog(commands.Cog):
                 "genero": genero.value if genero else None,
                 "decada": decada.value if decada else None,
                 "ids": ids,
+                "dropados": dropados,
                 "ultima": ultima,
                 "filtros": filtros,
                 "custo_filtros": custo,

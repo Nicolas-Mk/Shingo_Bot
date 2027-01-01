@@ -511,6 +511,20 @@ def salvar_progresso_mensal_em_lote(username: str, tipo: str, itens: list[Progre
         conn.commit()
 
 
+def salvar_formatos(formatos: dict[str, str]):
+    """Guarda { item_id: formato } dos mangás em mal_manga_info. Só grava o que mudou."""
+    if not formatos:
+        return
+    with sqlite3.connect("usuarios.db") as conn:
+        conn.executemany(
+            "INSERT INTO mal_manga_info (manga_id, formato) VALUES (?, ?) "
+            "ON CONFLICT(manga_id) DO UPDATE SET formato = excluded.formato "
+            "WHERE formato IS NOT excluded.formato",
+            list(formatos.items())
+        )
+        conn.commit()
+
+
 def criar_baseline_progresso(username: str, tipo: str, itens: list[tuple[str, int]]):
     """
     Cria a linha zerada de progresso mensal para [(item_id, duracao_ep_min), ...].
