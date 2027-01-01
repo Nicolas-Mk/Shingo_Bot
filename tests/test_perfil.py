@@ -156,14 +156,14 @@ class TestPerfil(TesteBot):
         for cor in ((255, 255, 255), (255, 255, 0), (0, 0, 0)):   # o texto é branco: nunca claro
             self.assertLess(max(pu.cor_do_corpo(Image.new("RGB", (9, 9), cor))), 100)
 
-    async def test_faixa_no_topo_cortada_na_diagonal(self):
+    async def test_faixa_no_topo_com_corte_reto(self):
         self.jogador(flingers=1000); self.comprar()
         card = self.card(await self.editar(background=anexo(imagem())))
         corpo = card.getpixel((3, card.height - 3)); self.assertFalse(parecida(corpo, VERMELHO))
         def fim(x):
             return next(y for y in range(card.height) if parecida(card.getpixel((x, y)), corpo))
-        self.assertGreater(fim(3), fim(card.width - 4))
-        self.assertTrue(0.25 < (fim(3) + fim(card.width - 4)) / 2 / card.height < 0.35)
+        self.assertEqual(fim(3), fim(card.width - 4))
+        self.assertTrue(0.25 < fim(3) / card.height < 0.35)
 
     def test_numeros_do_grafico(self):
         self.jogador(); self.lista()

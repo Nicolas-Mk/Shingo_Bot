@@ -4,13 +4,12 @@ Perfil em imagem: o card do /perfil, o background personalizado e o envio dele.
 O background é comprado na loja (item de sistema, ver cogs/loja.py), uma vez por servidor;
 depois disso a pessoa troca a imagem quando quiser. Sem imagem, a faixa é COR_FUNDO_PADRAO.
 
-O card lembra o perfil do Discord: o background é uma faixa no topo, cortada na diagonal pelo
+O card lembra o perfil do Discord: o background é uma faixa no topo, que termina no
 meio do avatar; o resto tem uma cor só, tirada do background.
 """
 import asyncio
 import colorsys
 import functools
-import math
 import re
 import sqlite3
 import unicodedata
@@ -42,9 +41,9 @@ COR_BARRA_VAZIA  = (52, 60, 80)
 _BRANCO          = (255, 255, 255)
 
 LARGURA, MARGEM, ESPACO, RAIO = 860, 24, 12, 14
+RAIO_BALAO = 28          # com uma linha só, as pontas do balão viram meio círculo
 FAIXA = 0.30             # parte da altura do card ocupada pelo background
 FAIXA_MAX = 290          # com descrição longa o card cresce, a faixa não
-INCLINACAO = 3.5         # graus do corte da faixa; sobe para a direita
 AVATAR, ANEL = 150, 7    # o anel tem a cor do corpo e separa a foto da faixa
 LUZ_CORPO = (0.11, 0.20) # claridade do corpo: sempre escuro, para o texto branco aparecer
 RADAR = (80, 62)         # metade da largura e da altura do gráfico
@@ -307,15 +306,18 @@ def _desenhar_balao(canvas: Image.Image, caixa: tuple, ponta: tuple, cor, borda)
     """Balão de fala: `ponta` é o ponto para onde o bico aponta, à esquerda da caixa."""
     s = _SS
     x0, y0, x1, y1 = caixa
-    base = y0 + 14 * s
-    bico = [(x0 + RAIO * s, base), ponta, (x0 + RAIO * s, base + 20 * s)]
+    raio = min(RAIO_BALAO * s, (y1 - y0) // 2)
+    base = ponta[1]
+    bico = [(x0 + raio, base - 11 * s), ponta, (x0 + raio, base + 11 * s)]
     draw = ImageDraw.Draw(canvas)
     e = 3 * s   # contorno: separa o balão da faixa
-    draw.rounded_rectangle((x0 - e, y0 - e, x1 + e, y1 + e), radius=RAIO * s + e, fill=borda)
-    draw.line(bico, fill=borda, width=2 * e, joint="curve")
-    draw.ellipse((ponta[0] - e, ponta[1] - e, ponta[0] + e, ponta[1] + e), fill=borda)
-    draw.rounded_rectangle(caixa, radius=RAIO * s, fill=cor)
-    draw.polygon(bico, fill=cor)
+    r = 2 * s   # ponta do bico arredondada
+    draw.rounded_rectangle((x0 - e, y0 - e, x1 + e, y1 + e), radius=raio + e, fill=borda)
+    for cor_atual, grossura in ((borda, r + e), (cor, r)):
+        draw.polygon(bico, fill=cor_atual)
+        draw.line(bico, fill=cor_atual, width=2 * grossura, joint="curve")
+        draw.ellipse((ponta[0] - grossura, ponta[1] - grossura, ponta[0] + grossura, ponta[1] + grossura), fill=cor_atual)
+    draw.rounded_rectangle(caixa, radius=raio, fill=cor)
 
 
 def gerar_card_perfil(p: Perfil, avatar: bytes | None) -> bytes:
@@ -328,9 +330,9 @@ def gerar_card_perfil(p: Perfil, avatar: bytes | None) -> bytes:
     # Balão com a descrição, à direita do avatar e do tamanho do texto
     av_tam = AVATAR * s
     av_cx = margem + 12 * s + av_tam // 2
-    balao_x, balao_pad = av_cx + av_tam // 2 + 34 * s, 16 * s
+    balao_x, balao_pad, balao_lado = av_cx + av_tam // 2 + 34 * s, 17 * s, 24 * s
     t_desc = _Texto(medida, 18)
-    balao_w = direita - balao_x - 2 * balao_pad
+    balao_w = direita - balao_x - 2 * balao_lado
     descricao = re.sub(r"<a?(:\w+:)\d+>", r"\1", p.descricao).strip()   # emote do servidor vira :nome:
     linhas = t_desc.quebrar(descricao or "Sem descrição definida.", balao_w)
     if len(linhas) > DESCRICAO_LINHAS:
@@ -376,18 +378,14 @@ def gerar_card_perfil(p: Perfil, avatar: bytes | None) -> bytes:
     av_cy = min(round(resto * FAIXA / (1 - FAIXA)), FAIXA_MAX * s)
     altura = -(-(av_cy + resto) // s) * s
 
-    # Corpo de uma cor só, e a faixa por cima com o corte na diagonal
-    subida = math.tan(math.radians(INCLINACAO))
-    corte_esq, corte_dir = av_cy + av_cx * subida, av_cy - (largura - av_cx) * subida
-    faixa = Image.new("RGB", (largura, math.ceil(corte_esq)), COR_FUNDO_PADRAO)
+    # Corpo de uma cor só, e a faixa por cima
+    faixa = Image.new("RGB", (largura, av_cy), COR_FUNDO_PADRAO)
     if p.background:
         faixa = _abrir_imagem(p.background, faixa)
     corpo = cor_do_corpo(faixa)
-    faixa = ImageOps.fit(faixa, (largura, math.ceil(corte_esq)), Image.LANCZOS)
-    mascara = Image.new("L", faixa.size, 0)
-    ImageDraw.Draw(mascara).polygon([(0, 0), (largura, 0), (largura, corte_dir), (0, corte_esq)], fill=255)
+    faixa = ImageOps.fit(faixa, (largura, av_cy), Image.LANCZOS)
     canvas = Image.new("RGB", (largura, altura), corpo)
-    canvas.paste(faixa, (0, 0), mascara)
+    canvas.paste(faixa, (0, 0))
 
     y_meio, y_baixo = av_cy + d_meio, av_cy + d_baixo
     x_eco = direita - LARGURA_ECONOMIA * s
@@ -415,10 +413,10 @@ def gerar_card_perfil(p: Perfil, avatar: bytes | None) -> bytes:
     alfa = COR_PAINEL[3] / 255
     cor_balao = tuple(round(c * alfa + f * (1 - alfa)) for c, f in zip(COR_PAINEL, corpo))
     balao_y = av_cy - balao_sobe
-    _desenhar_balao(canvas, (balao_x, balao_y, balao_x + balao_w + 2 * balao_pad, balao_y + balao_h),
-                    (av_cx + av_tam // 2 + 10 * s, balao_y + 32 * s), cor_balao, corpo)
+    _desenhar_balao(canvas, (balao_x, balao_y, balao_x + balao_w + 2 * balao_lado, balao_y + balao_h),
+                    (av_cx + av_tam // 2 + 14 * s, balao_y + min(34 * s, balao_h // 2)), cor_balao, corpo)
     for n, linha in enumerate(linhas):
-        t_desc.escrever(balao_x + balao_pad, balao_y + balao_pad + n * linha_h, linha, _BRANCO)
+        t_desc.escrever(balao_x + balao_lado, balao_y + balao_pad + n * linha_h, linha, _BRANCO)
 
     # Nome e dados
     t_nome = _que_caiba(draw, p.nome_exibido, interno, 34, 24)
