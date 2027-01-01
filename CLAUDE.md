@@ -33,7 +33,7 @@ Este arquivo é um mapa: diz onde cada coisa fica e o que não dá para perceber
 | `cogs/loja.py` | Loja, categorias em árvore, inventário, transferência. Itens de sistema (`ITENS_SISTEMA`) são criados em todos os servidores, com compra única e efeito automático: slot de quest (`quest_slots_extras`) e background do perfil (`perfil_backgrounds`). Ícones validados por `_parece_emoji` |
 | `cogs/games.py` + `views/blackjack_view.py`, `views/jankenpon_view.py` | Jogos: o cog guarda cooldowns e partidas; as views têm regras e dinheiro |
 | `cogs/user_profile.py`, `cogs/voice_xp.py` | Registro, perfil, XP por mensagem e por call. O tempo de call em andamento é salvo em `call_sessoes` a cada minuto e retomado no `on_ready` |
-| `cogs/utils/perfil_utils.py` | `/perfil` em imagem, com fontes reserva para emoji e japonês/coreano, e envio do background |
+| `cogs/utils/perfil_utils.py` | `/perfil` em imagem no estilo do Discord (background só na faixa do topo; o resto usa a cor predominante dele, `cor_do_corpo`), com fontes reserva para emoji e japonês/coreano, e envio do background |
 | `cogs/utils/radar_utils.py` | Gráfico hexagonal do `/perfil`, com os números da lista vinculada (`ler_lista`). Escala fixa (`CHEIO_*`, `FAIXA_*`), não comparada com os outros |
 | `cogs/utils/badges_utils.py` | Badges do perfil (`BADGES`, `conceder`, tabela `perfil_badges`) |
 | `utils/niveis.py` | Regra única de XP: custo de cada nível, recompensa em flingers e `somar_xp` (todo ganho de XP passa por aqui) |

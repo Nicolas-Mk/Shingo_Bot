@@ -2,10 +2,15 @@
 Perfil em imagem: o card do /perfil, o background personalizado e o envio dele.
 
 O background é comprado na loja (item de sistema, ver cogs/loja.py), uma vez por servidor;
-depois disso a pessoa troca a imagem quando quiser. Sem imagem, o fundo é COR_FUNDO_PADRAO.
+depois disso a pessoa troca a imagem quando quiser. Sem imagem, a faixa é COR_FUNDO_PADRAO.
+
+O card lembra o perfil do Discord: o background é uma faixa no topo, cortada na diagonal pelo
+meio do avatar; o resto tem uma cor só, tirada do background.
 """
 import asyncio
+import colorsys
 import functools
+import math
 import re
 import sqlite3
 import unicodedata
@@ -32,17 +37,20 @@ DB_PATH = "usuarios.db"
 
 COR_FUNDO_PADRAO = (52, 68, 120)   # perfil de quem não tem background personalizado
 COR_PAINEL       = (13, 17, 25, 185)   # escuro e translúcido: o texto fica legível em qualquer imagem
-OPACIDADE_BACKGROUND = 0.8             # o resto é COR_ATRAS: escurece a imagem para o texto aparecer
-COR_ATRAS        = COR_PAINEL[:3]
 COR_BARRA        = (99, 155, 255)
 COR_BARRA_VAZIA  = (52, 60, 80)
 _BRANCO          = (255, 255, 255)
 
 LARGURA, MARGEM, ESPACO, RAIO = 860, 24, 12, 14
-RADAR = (80, 60)         # metade da largura e da altura do gráfico
-LARGURA_RADAR = 364      # com os textos dos lados
+FAIXA = 0.30             # parte da altura do card ocupada pelo background
+FAIXA_MAX = 290          # com descrição longa o card cresce, a faixa não
+INCLINACAO = 3.5         # graus do corte da faixa; sobe para a direita
+AVATAR, ANEL = 150, 7    # o anel tem a cor do corpo e separa a foto da faixa
+LUZ_CORPO = (0.11, 0.20) # claridade do corpo: sempre escuro, para o texto branco aparecer
+RADAR = (80, 62)         # metade da largura e da altura do gráfico
+LARGURA_RADAR = 396      # painel do gráfico, com os textos dos lados
 LARGURA_ECONOMIA = 300
-BADGES_POR_LINHA = 4
+BADGES_POR_LINHA = 4     # a metade quando há gráfico ao lado
 DESCRICAO_LINHAS = 15   # mais que isso (só com muitas quebras de linha) termina em "…"
 
 TAMANHO_MAX_ARQUIVO = 8 * 1024 * 1024
@@ -230,6 +238,22 @@ def comprimir_background(conteudo: bytes) -> bytes:
         return _para_jpeg(Image.alpha_composite(fundo, img).convert("RGB"), 82)
 
 
+def cor_do_corpo(faixa: Image.Image) -> tuple[int, int, int]:
+    """Cor predominante da imagem, escurecida. Entre cores de área parecida, ganha a mais viva."""
+    pequena = faixa.convert("RGB").resize((96, 96), Image.BOX).quantize(8, Image.Quantize.MEDIANCUT)
+    paleta = pequena.getpalette()
+
+    def peso(item):
+        area, n = item
+        r, g, b = paleta[3 * n:3 * n + 3]
+        return area * (1 + 2 * (max(r, g, b) - min(r, g, b)) / 255)
+
+    _, n = max(pequena.getcolors(), key=peso)
+    matiz, luz, saturacao = colorsys.rgb_to_hls(*(c / 255 for c in paleta[3 * n:3 * n + 3]))
+    luz = min(LUZ_CORPO[1], max(LUZ_CORPO[0], luz))
+    return tuple(round(c * 255) for c in colorsys.hls_to_rgb(matiz, luz, min(saturacao, 0.6)))
+
+
 def _milhar(n: int) -> str:
     return f"{n:,}".replace(",", ".")
 
@@ -279,84 +303,137 @@ def desenhar_paineis(canvas: Image.Image, caixas: list[tuple]):
     canvas.paste(camada, (0, 0), camada)
 
 
+def _desenhar_balao(canvas: Image.Image, caixa: tuple, ponta: tuple, cor, borda):
+    """Balão de fala: `ponta` é o ponto para onde o bico aponta, à esquerda da caixa."""
+    s = _SS
+    x0, y0, x1, y1 = caixa
+    base = y0 + 14 * s
+    bico = [(x0 + RAIO * s, base), ponta, (x0 + RAIO * s, base + 20 * s)]
+    draw = ImageDraw.Draw(canvas)
+    e = 3 * s   # contorno: separa o balão da faixa
+    draw.rounded_rectangle((x0 - e, y0 - e, x1 + e, y1 + e), radius=RAIO * s + e, fill=borda)
+    draw.line(bico, fill=borda, width=2 * e, joint="curve")
+    draw.ellipse((ponta[0] - e, ponta[1] - e, ponta[0] + e, ponta[1] + e), fill=borda)
+    draw.rounded_rectangle(caixa, radius=RAIO * s, fill=cor)
+    draw.polygon(bico, fill=cor)
+
+
 def gerar_card_perfil(p: Perfil, avatar: bytes | None) -> bytes:
     s = _SS
     margem, espaco, pad = MARGEM * s, ESPACO * s, 18 * s
     largura = LARGURA * s
-    interno = largura - 2 * margem - 2 * pad
-
+    direita = largura - margem
     medida = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+
+    # Balão com a descrição, à direita do avatar e do tamanho do texto
+    av_tam = AVATAR * s
+    av_cx = margem + 12 * s + av_tam // 2
+    balao_x, balao_pad = av_cx + av_tam // 2 + 34 * s, 16 * s
     t_desc = _Texto(medida, 18)
+    balao_w = direita - balao_x - 2 * balao_pad
     descricao = re.sub(r"<a?(:\w+:)\d+>", r"\1", p.descricao).strip()   # emote do servidor vira :nome:
-    linhas = t_desc.quebrar(descricao or "Sem descrição definida.", interno)
+    linhas = t_desc.quebrar(descricao or "Sem descrição definida.", balao_w)
     if len(linhas) > DESCRICAO_LINHAS:
         linhas = linhas[:DESCRICAO_LINHAS]
-        linhas[-1] = t_desc.cortar(linhas[-1] + "…", interno)
+        linhas[-1] = t_desc.cortar(linhas[-1] + "…", balao_w)
+    balao_w = min(balao_w, max(map(t_desc.largura, linhas)))
+    linha_h = 27 * s
+    balao_h = 2 * balao_pad + linha_h * (len(linhas) - 1) + t_desc.altura
+    balao_sobe = 50 * s   # quanto do balão fica acima do centro do avatar
 
-    av_tam, linha_h = 120 * s, 27 * s
+    # Nome e dados, abaixo do avatar
+    x0 = margem + pad
+    interno = direita - pad - x0
+    t_nome, t_sub = _que_caiba(medida, p.nome_exibido, interno, 34, 24), _Texto(medida, 17)
+    dados = [f"@{p.nome}", f"Registrado em {_data(p.registrado_em)}"]
+    if p.lista:
+        dados.append(f"{nome_fonte(p.lista.fonte)}: {p.lista.username}")
+    linhas_dados = [dados[0]]
+    for dado in dados[1:]:
+        junto = f"{linhas_dados[-1]}  ·  {dado}"
+        if t_sub.largura(junto) <= interno:
+            linhas_dados[-1] = junto
+        else:
+            linhas_dados.append(dado)
+    nome_h = t_nome.altura + len(linhas_dados) * (14 * s + t_sub.altura)
+
+    # Gráfico e badges dividem a última linha; sem gráfico, as badges ficam com ela toda
     eixos = p.lista.eixos if p.lista else []
-    topo_h = av_tam + 2 * pad
-    desc_h = 2 * pad + linha_h * (len(linhas) - 1) + t_desc.altura
-    meio_h = 136 * s   # nível e economia, lado a lado
+    por_linha = BADGES_POR_LINHA // 2 if eixos else BADGES_POR_LINHA
     medalha, badge_h = 50 * s, 62 * s
-    linhas_badges = max(1, -(-len(p.badges) // BADGES_POR_LINHA))
-    titulo_h = _Texto(medida, 17).altura + 16 * s
-    badges_h = 2 * pad + titulo_h + (linhas_badges * badge_h - (badge_h - medalha) if p.badges else t_desc.altura)
-    altura = 2 * margem + 3 * espaco + topo_h + desc_h + meio_h + badges_h
+    titulo_h = t_sub.altura + 16 * s
+    linhas_badges = -(-len(p.badges) // por_linha)
+    baixo_h = 2 * pad + titulo_h + (linhas_badges * badge_h - (badge_h - medalha) if p.badges else t_desc.altura)
+    if eixos:
+        baixo_h = max(baixo_h, 2 * RADAR[1] * s + 2 * pad)
 
-    # Fundo cobrindo o card inteiro, recortado pelo centro
-    canvas = Image.new("RGB", (largura, altura), COR_FUNDO_PADRAO)
+    # Alturas contadas a partir do centro do avatar, que é onde a faixa termina
+    meio_h = 136 * s   # nível e economia, lado a lado
+    d_nome = max(av_tam // 2 + ANEL * s, balao_h - balao_sobe) + 18 * s
+    d_meio = d_nome + nome_h + 20 * s
+    d_baixo = d_meio + meio_h + espaco
+    resto = d_baixo + baixo_h + margem
+    av_cy = min(round(resto * FAIXA / (1 - FAIXA)), FAIXA_MAX * s)
+    altura = -(-(av_cy + resto) // s) * s
+
+    # Corpo de uma cor só, e a faixa por cima com o corte na diagonal
+    subida = math.tan(math.radians(INCLINACAO))
+    corte_esq, corte_dir = av_cy + av_cx * subida, av_cy - (largura - av_cx) * subida
+    faixa = Image.new("RGB", (largura, math.ceil(corte_esq)), COR_FUNDO_PADRAO)
     if p.background:
-        fundo = _abrir_imagem(p.background, canvas)
-        fundo = ImageOps.fit(fundo, (largura, altura), Image.LANCZOS)
-        canvas = Image.blend(Image.new("RGB", fundo.size, COR_ATRAS), fundo, OPACIDADE_BACKGROUND)
+        faixa = _abrir_imagem(p.background, faixa)
+    corpo = cor_do_corpo(faixa)
+    faixa = ImageOps.fit(faixa, (largura, math.ceil(corte_esq)), Image.LANCZOS)
+    mascara = Image.new("L", faixa.size, 0)
+    ImageDraw.Draw(mascara).polygon([(0, 0), (largura, 0), (largura, corte_dir), (0, corte_esq)], fill=255)
+    canvas = Image.new("RGB", (largura, altura), corpo)
+    canvas.paste(faixa, (0, 0), mascara)
 
-    # Painéis translúcidos
-    y_topo = margem
-    y_desc = y_topo + topo_h + espaco
-    y_meio = y_desc + desc_h + espaco
-    y_badges = y_meio + meio_h + espaco
-    direita = largura - margem
+    y_meio, y_baixo = av_cy + d_meio, av_cy + d_baixo
     x_eco = direita - LARGURA_ECONOMIA * s
-    paineis = [(margem, y_topo, direita, y_topo + topo_h),
-               (margem, y_desc, direita, y_desc + desc_h),
-               (margem, y_meio, x_eco - espaco, y_meio + meio_h),
+    x_radar = direita - LARGURA_RADAR * s
+    fim_badges = x_radar - espaco if eixos else direita
+    paineis = [(margem, y_meio, x_eco - espaco, y_meio + meio_h),
                (x_eco, y_meio, direita, y_meio + meio_h),
-               (margem, y_badges, direita, y_badges + badges_h)]
+               (margem, y_baixo, fim_badges, y_baixo + baixo_h)]
+    if eixos:
+        paineis.append((x_radar, y_baixo, direita, y_baixo + baixo_h))
     desenhar_paineis(canvas, paineis)
 
     draw = ImageDraw.Draw(canvas)
     t_sub = _Texto(draw, 17)
     t_desc = _Texto(draw, 18)
     t_forte = _Texto(draw, 22, negrito=True)
-    x0 = margem + pad
 
-    # Avatar e nome, centralizados um no outro
+    # Avatar
+    r = av_tam // 2 + ANEL * s
+    draw.ellipse((av_cx - r, av_cy - r, av_cx + r, av_cy + r), fill=corpo)
     foto = ImageOps.fit(_abrir_imagem(avatar, _placeholder_avatar()), (av_tam, av_tam), Image.LANCZOS)
-    canvas.paste(foto, (x0, y_topo + (topo_h - av_tam) // 2), _mascara_circular((av_tam, av_tam)))
-    tx = x0 + av_tam + 24 * s
-    tw = direita - (LARGURA_RADAR * s if eixos else pad) - tx
-    t_nome = _que_caiba(draw, p.nome_exibido, tw, 32, 22)
-    dados = [f"@{p.nome}", f"Registrado em {_data(p.registrado_em)}"]
-    if p.lista:
-        dados.append(f"{nome_fonte(p.lista.fonte)}: {p.lista.username}")
-    vao = 16 * s
-    y = y_topo + (topo_h - t_nome.altura - len(dados) * (vao + t_sub.altura)) // 2
-    t_nome.escrever(tx, y, t_nome.cortar(p.nome_exibido, tw), _BRANCO)
-    y += t_nome.altura + vao
-    for dado in dados:
-        t_dado = t_sub if t_sub.largura(dado) <= tw else _Texto(draw, 15)
-        t_dado.escrever(tx, y, t_dado.cortar(dado, tw), _BRANCO)
-        y += t_sub.altura + vao
+    canvas.paste(foto, (av_cx - av_tam // 2, av_cy - av_tam // 2), _mascara_circular((av_tam, av_tam)))
+
+    # Balão, com a mesma cor que os painéis têm sobre o corpo
+    alfa = COR_PAINEL[3] / 255
+    cor_balao = tuple(round(c * alfa + f * (1 - alfa)) for c, f in zip(COR_PAINEL, corpo))
+    balao_y = av_cy - balao_sobe
+    _desenhar_balao(canvas, (balao_x, balao_y, balao_x + balao_w + 2 * balao_pad, balao_y + balao_h),
+                    (av_cx + av_tam // 2 + 10 * s, balao_y + 32 * s), cor_balao, corpo)
+    for n, linha in enumerate(linhas):
+        t_desc.escrever(balao_x + balao_pad, balao_y + balao_pad + n * linha_h, linha, _BRANCO)
+
+    # Nome e dados
+    t_nome = _que_caiba(draw, p.nome_exibido, interno, 34, 24)
+    y = av_cy + d_nome
+    t_nome.escrever(x0, y, t_nome.cortar(p.nome_exibido, interno), _BRANCO)
+    y += t_nome.altura
+    for linha in linhas_dados:
+        y += 14 * s
+        t_sub.escrever(x0, y, t_sub.cortar(linha, interno), _BRANCO)
+        y += t_sub.altura
 
     # Gráfico da lista
     if eixos:
-        desenhar_radar(canvas, direita - LARGURA_RADAR * s / 2, y_topo + topo_h / 2,
+        desenhar_radar(canvas, x_radar + LARGURA_RADAR * s / 2, y_baixo + baixo_h / 2,
                        RADAR[0] * s, RADAR[1] * s, eixos, _Texto(draw, 14), _Texto(draw, 17, negrito=True), _BRANCO, s)
-
-    # Descrição
-    for n, linha in enumerate(linhas):
-        t_desc.escrever(x0, y_desc + pad + n * linha_h, linha, _BRANCO)
 
     # Nível, barra de XP e colocação, centralizados na altura do painel
     falta = xp_necessario(p.nivel)
@@ -397,16 +474,16 @@ def gerar_card_perfil(p: Perfil, avatar: bytes | None) -> bytes:
         t_menor_valor.escrever(x_dir + dir_w - t_menor_valor.largura(texto), ty, texto, _BRANCO)
 
     # Badges
-    y = y_badges + pad
+    y = y_baixo + pad
     t_sub.escrever(x0, y, "Badges", _BRANCO)
     y += titulo_h
     if not p.badges:
         t_desc.escrever(x0, y, "Nenhuma badge ainda.", _BRANCO)
     t_badge, t_vezes = _Texto(draw, 16, negrito=True), _Texto(draw, 14)
-    col_w = interno / BADGES_POR_LINHA
+    col_w = (fim_badges - pad - x0) / por_linha
     for n, b in enumerate(p.badges):
-        x = x0 + (n % BADGES_POR_LINHA) * col_w
-        topo = y + n // BADGES_POR_LINHA * badge_h
+        x = x0 + (n % por_linha) * col_w
+        topo = y + n // por_linha * badge_h
         _desenhar_medalha(canvas, b.badge, round(x), topo, medalha)
         bx, bw = x + medalha + 8 * s, col_w - medalha - 14 * s
         ty = topo + (medalha - t_badge.altura - 11 * s - t_vezes.altura) // 2

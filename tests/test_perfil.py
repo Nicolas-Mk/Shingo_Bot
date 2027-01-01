@@ -33,12 +33,6 @@ def pessoa(uid=ANA, avatar=None):
     p = Pessoa(uid); p.display_avatar = NS(replace=lambda **k: NS(read=read)); return p
 
 
-def no_card(cor):
-    """Cor de um background depois da opacidade."""
-    o = pu.OPACIDADE_BACKGROUND
-    return tuple(c * o + f * (1 - o) for c, f in zip(cor, pu.COR_ATRAS))
-
-
 def parecida(a, b):
     return all(abs(x - y) <= 6 for x, y in zip(a, b))
 
@@ -93,7 +87,7 @@ class TestPerfil(TesteBot):
         self.assertEqual(self.card(await self.perfil()).getpixel((3, 3)), pu.COR_FUNDO_PADRAO)
         for cor in (VERMELHO, (30, 160, 60)):
             i = await self.editar(background=anexo(imagem(cor)))
-            self.assertTrue(parecida(self.card(i).getpixel((3, 3)), no_card(cor)))
+            self.assertTrue(parecida(self.card(i).getpixel((3, 3)), cor))
         self.assertEqual(self.card(await self.perfil(BIA)).getpixel((3, 3)), pu.COR_FUNDO_PADRAO)
         self.assertEqual(self.carteira(), 1500)
 
@@ -101,7 +95,7 @@ class TestPerfil(TesteBot):
         self.jogador(flingers=1000); self.comprar()
         modal = pu.EnviarBackgroundModal(); modal.imagem.component._values = [anexo(imagem())]
         i = Interacao(pessoa()); await modal.on_submit(i)
-        self.assertTrue(parecida(self.card(i).getpixel((3, 3)), no_card(VERMELHO)))
+        self.assertTrue(parecida(self.card(i).getpixel((3, 3)), VERMELHO))
 
     async def test_sem_o_item_ou_com_arquivo_ruim_nao_troca(self):
         self.jogador(flingers=1000)
@@ -131,7 +125,7 @@ class TestPerfil(TesteBot):
             sql("DELETE FROM usuarios")
             self.jogador(descricao=descricao, nivel=99, xp=0, flingers=-100, banco=10**12, data_registro=None)
             card = self.card(await self.perfil(avatar=imagem()))
-            self.assertLess(card.height, 1100)
+            self.assertLess(card.height, 1200)
 
     def lista(self, username="Conta", fonte="mal", uid=ANA, guild=GUILD):
         sql("INSERT INTO mal_usuarios (guild_id, username, fonte, discord) VALUES (?, ?, ?, ?)", guild, username, fonte, uid)
@@ -140,16 +134,36 @@ class TestPerfil(TesteBot):
         sql("INSERT INTO mal_snapshots (username, tipo, item_id, snapshot) VALUES (?, ?, ?, ?)", username, tipo, item, snapshot)
 
     async def test_grafico_so_para_quem_tem_lista_sincronizada(self):
-        self.jogador(); sem = self.card(await self.perfil()).height
+        self.jogador(); sem = self.card(await self.perfil())
         self.lista(uid=BIA); self.lista("Outro", guild=GUILD + 1)
         self.assertIsNone(pu.ler_perfil(ANA, GUILD, "x").lista)
         self.lista("Minha", "anilist"); p = pu.ler_perfil(ANA, GUILD, "x").lista
         self.assertEqual((p.username, p.fonte, p.eixos), ("Minha", "anilist", []))   # ainda sem sync
-        self.assertEqual(self.card(await self.perfil()).height, sem)
+        self.assertEqual(self.card(await self.perfil()).height, sem.height)
         self.item_da_lista("anime", "1", '{"status": "watching"}', "Minha")
         card = self.card(await self.perfil())
-        self.assertEqual(card.height, sem)   # o gráfico não aumenta o topo
-        self.assertTrue(any(parecida(card.getpixel((x, 102)), radar.COR_RADAR) for x in range(520, card.width - 40)))
+        def tem_grafico(c):   # na parte de baixo, à direita das badges
+            return any(parecida(c.getpixel((x, y)), radar.COR_RADAR)
+                       for x in range(480, c.width - 40) for y in range(c.height - 130, c.height - 30))
+        self.assertTrue(tem_grafico(card)); self.assertFalse(tem_grafico(sem))
+
+    def test_cor_do_corpo_acompanha_o_background(self):
+        for cor, maior in (((230, 40, 40), 0), ((40, 200, 60), 1), ((60, 90, 240), 2)):
+            corpo = pu.cor_do_corpo(Image.new("RGB", (300, 100), cor))
+            self.assertEqual(corpo.index(max(corpo)), maior)
+        mista = Image.new("RGB", (300, 100), (230, 40, 40)); mista.paste((40, 200, 60), (0, 0, 60, 100))
+        corpo = pu.cor_do_corpo(mista); self.assertEqual(corpo.index(max(corpo)), 0)
+        for cor in ((255, 255, 255), (255, 255, 0), (0, 0, 0)):   # o texto é branco: nunca claro
+            self.assertLess(max(pu.cor_do_corpo(Image.new("RGB", (9, 9), cor))), 100)
+
+    async def test_faixa_no_topo_cortada_na_diagonal(self):
+        self.jogador(flingers=1000); self.comprar()
+        card = self.card(await self.editar(background=anexo(imagem())))
+        corpo = card.getpixel((3, card.height - 3)); self.assertFalse(parecida(corpo, VERMELHO))
+        def fim(x):
+            return next(y for y in range(card.height) if parecida(card.getpixel((x, y)), corpo))
+        self.assertGreater(fim(3), fim(card.width - 4))
+        self.assertTrue(0.25 < (fim(3) + fim(card.width - 4)) / 2 / card.height < 0.35)
 
     def test_numeros_do_grafico(self):
         self.jogador(); self.lista()
